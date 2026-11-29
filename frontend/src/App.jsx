@@ -325,7 +325,8 @@ function Dashboard(){
  const canManage=canEdit(user,'dashboard');
  const canSync=canManage||canEdit(user,'gpsTrack');
  const canTrack=canView(user,'gpsTrack');
- const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [countdown,setCountdown]=useState('--:--:--');const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
+ const isAdmin=isAdminUser(user);
+ const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [schedulerStatus,setSchedulerStatus]=useState(null);const [schedulerStatusError,setSchedulerStatusError]=useState(false);const [schedulerActionLoading,setSchedulerActionLoading]=useState(false);const [countdown,setCountdown]=useState('--:--:--');const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
  const loadInFlight=useRef(false);const refreshQueued=useRef(false);const syncInFlight=useRef(false);const previousSyncAt=useRef(null);
  const transitLocationBatch=useLocationBatch(transitModal,data?.transit?.rows||[]);
  const loadSyncStatus=async()=>{
@@ -338,6 +339,42 @@ function Dashboard(){
    if(previous&&nextStatus?.lastSyncAt&&new Date(nextStatus.lastSyncAt)>new Date(previous))void load(true);
   }catch(error){setSyncStatus(null);showToast(getErrorMessage(error,'Failed to load GPS sync status'),'error')}
  };
+  const loadSchedulerStatus=async(notify=false)=>{
+   if(!isAdminUser(user)){
+    setSchedulerStatus(null);
+    setSchedulerStatusError(true);
+    return;
+   }
+   try{
+    const responseData=(await axios.get('/scheduler/status')).data;
+    if(!isRecordResponse(responseData))throw new Error('Invalid scheduler status response');
+    setSchedulerStatus(responseData);
+    setSchedulerStatusError(false);
+   }catch(error){
+    setSchedulerStatus(null);
+    setSchedulerStatusError(true);
+    if(notify)showToast(getErrorMessage(error,'Scheduler status unavailable'),'error');
+   }
+  };
+  const changeSchedulerEnabled=async()=>{
+   if(!schedulerStatus||schedulerActionLoading)return;
+   setSchedulerActionLoading(true);
+   try{
+    await axios.post(schedulerStatus.enabled?'/scheduler/disable':'/scheduler/enable');
+    await loadSchedulerStatus();
+   }catch(error){showToast(getErrorMessage(error,'Could not update scheduler'),'error')}
+   finally{setSchedulerActionLoading(false)}
+  };
+  const changeSchedulerInterval=async(event)=>{
+   const minutes=Number(event.target.value);
+   if(schedulerActionLoading)return;
+   setSchedulerActionLoading(true);
+   try{
+    await axios.patch('/scheduler/interval',{minutes});
+    await loadSchedulerStatus();
+   }catch(error){showToast(getErrorMessage(error,'Could not update scheduler interval'),'error')}
+   finally{setSchedulerActionLoading(false)}
+  };
  const load=async(silent=false)=>{
   if(loadInFlight.current){if(silent)refreshQueued.current=true;return}
   loadInFlight.current=true;
@@ -352,8 +389,8 @@ function Dashboard(){
    if(refreshQueued.current){refreshQueued.current=false;void load(true)}
   }
  };
- useEffect(()=>{load();loadSyncStatus()},[]);
- useEffect(()=>{const refresh=()=>{load();loadSyncStatus()};window.addEventListener('gps-sync-complete',refresh);return()=>window.removeEventListener('gps-sync-complete',refresh)},[]);
+ useEffect(()=>{load();loadSyncStatus();loadSchedulerStatus()},[]);
+ useEffect(()=>{const refresh=()=>{load();loadSyncStatus();loadSchedulerStatus()};window.addEventListener('gps-sync-complete',refresh);return()=>window.removeEventListener('gps-sync-complete',refresh)},[]);
  useEffect(()=>{
   const refresh=()=>{if(!document.hidden)load(true)};
   const interval=window.setInterval(refresh,15000);
@@ -367,13 +404,12 @@ function Dashboard(){
   return()=>{window.clearInterval(interval);document.removeEventListener('visibilitychange',refresh)};
  },[]);
  useEffect(()=>{
-  if(!syncStatus?.nextSyncAt){setCountdown(syncStatus?.schedulerStatus==='Inactive'?'Inactive':'--:--:--');return}
-  const offset=getServerClockOffset(syncStatus.serverTime);
-  const tick=()=>setCountdown(formatCountdown(syncStatus.nextSyncAt,offset));
+  if(!schedulerStatus?.nextExecution){setCountdown('--:--:--');return}
+  const tick=()=>setCountdown(formatCountdown(schedulerStatus.nextExecution));
   tick();
   const interval=setInterval(tick,1000);
   return()=>clearInterval(interval);
- },[syncStatus?.nextSyncAt,syncStatus?.serverTime,syncStatus?.schedulerStatus]);
+ },[schedulerStatus?.nextExecution]);
  const sync=async()=>{
   if(syncInFlight.current)return;
   if(syncStatus?.isSyncing){
@@ -396,7 +432,7 @@ function Dashboard(){
   }
   finally{
    window.dispatchEvent(new CustomEvent('gps-sync-complete'));
-   await Promise.all([load(true),loadSyncStatus()]);
+   await Promise.all([load(true),loadSyncStatus(),loadSchedulerStatus()]);
    syncInFlight.current=false;
   }
  };
@@ -443,11 +479,11 @@ function Dashboard(){
    <div className="dashboard-title"><p className="eyebrow">Fleet operations</p><h1>Dashboard</h1></div>
    <div className="dashboard-sync-grid">
     <article className="dashboard-info-card dashboard-next-sync">
-     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{!syncStatus?'Status unavailable':syncStatus.schedulerStatus==='Active'?`${syncStatus.nextSyncAt?`${fmtIst(syncStatus.nextSyncAt)} IST · `:''}Scheduler active - every 30 min`:'Inactive'}</p>{syncStatus?.lastError&&<small role="alert">{syncStatus.lastError}</small>}</div>
+     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{schedulerStatus?.enabled?`Scheduler running - every ${schedulerStatus.intervalMinutes||30} min`:schedulerStatusError?'Scheduler status unavailable':schedulerStatus?'Scheduler paused':'Loading scheduler status…'}</p>{schedulerStatus?.nextExecution&&<p>Next: {fmtIst(schedulerStatus.nextExecution)} IST</p>}<p>Last sync: {schedulerStatus?.lastExecution?fmtIst(schedulerStatus.lastExecution):'No run recorded'} · {schedulerStatus?.lastStatus||'—'}</p>{isAdmin&&schedulerStatusError&&<button type="button" className="scheduler-retry" onClick={()=>loadSchedulerStatus(true)}>Retry</button>}</div>
      <Timer aria-hidden="true"/>
     </article>
     <article className="dashboard-info-card dashboard-sync-state">
-      <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?syncStatus.lastSyncStatus||'No sync recorded':'Status unavailable'}</strong><p>{!syncStatus?'Status unavailable':syncStatus.schedulerStatus==='Active'?'Scheduler active - every 30 min':'Inactive'}</p>{syncStatus?.lastError&&<small role="alert">{syncStatus.lastError}</small>}</div>
+      <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?syncStatus.lastSyncStatus||'No sync recorded':'Status unavailable'}</strong><p>{schedulerStatus?.enabled?`Scheduler running - every ${schedulerStatus.intervalMinutes||30} min`:schedulerStatusError?'Scheduler status unavailable':schedulerStatus?'Scheduler paused':'Loading scheduler status…'}</p>{syncStatus?.lastError&&<small role="alert">{syncStatus.lastError}</small>}</div>
      <Navigation aria-hidden="true"/>
     </article>
     {canSync&&<AnimatedButton variant="blue" className="dashboard-manual-sync" loading={isSyncing} disabled={isSyncing} onClick={sync} aria-label="GPS Sync">
@@ -459,6 +495,35 @@ function Dashboard(){
     </article>
    </div>
   </div>
+  {isAdmin&&<section className="scheduler-panel" aria-label="Scheduler controls">
+   <div className="scheduler-panel-head">
+    <div><p className="eyebrow">Cron-job.org</p><h2>Scheduler</h2></div>
+    <div className="scheduler-panel-controls">
+     <label>Interval
+      <select value={schedulerStatus?.intervalMinutes||30} onChange={changeSchedulerInterval} disabled={schedulerActionLoading||!schedulerStatus}>
+       {[5,10,15,30,60].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
+      </select>
+     </label>
+     <button type="button" className={`scheduler-toggle ${schedulerStatus?.enabled?'is-enabled':''}`} onClick={changeSchedulerEnabled} disabled={schedulerActionLoading||!schedulerStatus}>
+      {schedulerActionLoading?'Saving…':schedulerStatus?.enabled?'Disable':'Enable'}
+     </button>
+    </div>
+   </div>
+   {schedulerStatusError?<p className="scheduler-panel-error">Scheduler status unavailable. <button type="button" onClick={()=>loadSchedulerStatus(true)}>Retry</button></p>:
+    <div className="scheduler-history-wrap">
+     <table className="scheduler-history">
+      <thead><tr><th>Time</th><th>Status</th><th>HTTP code</th><th>Duration</th></tr></thead>
+      <tbody>{(schedulerStatus?.recentHistory||[]).length?
+       schedulerStatus.recentHistory.map((run,index)=><tr key={`${run.time||'run'}-${index}`}>
+        <td>{run.time?fmtIst(run.time):'—'}</td>
+        <td><span className={`scheduler-run-status ${run.status==='OK'?'is-ok':'is-failed'}`}>{run.status}</span></td>
+        <td>{run.httpStatus??'—'}</td>
+        <td>{Number.isFinite(run.durationMs)?`${(run.durationMs/1000).toFixed(2)} s`:'—'}</td>
+       </tr>):<tr><td colSpan="4">No runs recorded</td></tr>}
+      </tbody>
+     </table>
+    </div>}
+  </section>}
   <div className="widget-grid dashboard-stats">
    {!data.plantsAvailable&&<div className="dashboard-widget-unavailable" role="status">Plant widget data is temporarily unavailable.</div>}
    {data.plantsAvailable&&data.plants.map((p,i)=>{

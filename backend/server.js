@@ -1,4 +1,8 @@
 require('dotenv').config({path:require('path').join(__dirname,'.env')});
+const cronJobApiKey=String(process.env.CRONJOB_API_KEY||'').trim();
+console.info('[startup] cron-job.org API key configuration',{
+ present:Boolean(cronJobApiKey),length:cronJobApiKey.length
+});
 const express=require('express');
 const mongoose=require('mongoose');
 const bcrypt=require('bcryptjs');
@@ -17,6 +21,7 @@ const path=require('path');
 const fs=require('fs');
 const M=require('./models');
 const {normalizePermissions,hasPermission}=require('./permissions');
+const createSchedulerRouter=require('./routes/schedulerRoutes');
 const reverseGeocoding=require('./services/reverseGeocodingService');
 const wheelseyeService=require('./services/wheelseyeService');
 const {mapProviderPayload}=require('./services/gpsProviderData');
@@ -33,7 +38,7 @@ const {
  GPS_SYNC_INTERVAL_MS,GPS_SYNC_RETRY_MS,GPS_SYNC_HEARTBEAT_MS,
  isGpsSchedulerHealthy,isGpsSchedulerSecretValid,
  getNextAutoSyncAt,getNextScheduledSyncAt,getNextGpsExecutionAt,
- isGpsSyncDue,isGpsSyncStale,getGpsRetryAt
+ isGpsSyncStale,getGpsRetryAt
 }=require('./services/gpsSyncSchedule');
 const {
  normalizeVehicleNumber:normalizeNumber,groupByVehicleNumber,vehicleNumberRegex
@@ -65,7 +70,7 @@ app.use(express.json({limit:'1mb'}));
 app.use(cookieParser());
 app.get('/',(_req,res)=>res.json({ok:true,service:'Sikka Fleet API'}));
 app.get('/api/health',(_req,res)=>res.json({ok:true}));
-const cronSyncHandler=async(req,res,next)=>{
+const cronSyncHandler=async(req,res)=>{
  const configuredSecret=String(process.env.CRON_SECRET||'');
  if(!configuredSecret)return res.status(500).json({error:'CRON_SECRET is not configured on the server'});
  const match=String(req.get('authorization')||'').match(/^Bearer\s+(.+)$/i);
@@ -73,51 +78,41 @@ const cronSyncHandler=async(req,res,next)=>{
  if(!isGpsSchedulerSecretValid(candidate,configuredSecret)){
   return res.status(401).json({error:'Unauthorized'});
  }
+ const startedAt=new Date();
  try{
   await ensureInitialized();
-  const heartbeatAt=new Date();
-  const configBefore=await M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean();
-  const lastAutoSync=configBefore?.nextExecutionAt?null:await M.SyncLog.findOne({
-   type:'auto',finishedAt:{$exists:true}
-  }).sort({finishedAt:-1}).lean();
-  await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-   enabled:true,intervalMinutes:30,schedulerMode:'external',
-   schedulerStatus:'running',schedulerHeartbeatAt:heartbeatAt,
-   ...(configBefore?.nextExecutionAt?{}:{nextExecutionAt:heartbeatAt})
-  }},{upsert:true});
-  const config={...configBefore,schedulerMode:'external',schedulerHeartbeatAt:heartbeatAt,
-   nextExecutionAt:configBefore?.nextExecutionAt||heartbeatAt};
-  if(!isGpsSyncDue(heartbeatAt,config,lastAutoSync)){
-   return res.status(200).json({
-    ok:true,skipped:'not due',nextExecutionAt:getNextGpsExecutionAt(heartbeatAt,config,lastAutoSync)
-   });
-  }
   const result=await runSync('AUTO');
-  if(!result.started)return res.status(200).json({ok:true,skipped:'already running'});
+  const durationMs=Date.now()-startedAt.getTime();
+  const skipped=!result.started;
+  const success=skipped||Boolean(result.success);
+  const synced=Number(result.totalVehiclesSynced)||0;
+  await M.CronSyncLog.create({
+   startedAt,finishedAt:new Date(),success,status:skipped?'skipped':success?'success':'failed',
+   vehiclesSynced:synced,durationMs,
+   errorMessage:skipped?'Sync already running':success?'':String(result.error||result.message||'GPS sync failed')
+  });
+  if(!success)return res.status(500).json({
+   ok:false,synced,durationMs,error:String(result.error||result.message||'GPS sync failed')
+  });
   return res.status(200).json({
-   ok:Boolean(result.success),startedAt:result.startedAt,finishedAt:result.finishedAt,
-   vehiclesSynced:result.totalVehiclesSynced||0,message:result.message||'',
-   warnings:result.warnings||[]
+   ok:true,synced,durationMs,...(skipped?{skipped:'already running'}:{})
   });
  }catch(error){
-  const nextRetryAt=getGpsRetryAt();
-  await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-   nextRetryAt,schedulerStatus:'running',schedulerMode:'external',
-   schedulerHeartbeatAt:new Date()
-  }},{upsert:true}).catch(scheduleError=>console.error('[gps-sync] Could not save cron retry time',{
-   message:scheduleError.message,stack:scheduleError.stack
-  }));
-  console.error('[gps-sync] Cron request failed',{
-   message:error.message,stack:error.stack
-  });
-  return res.status(500).json({
-   ok:false,startedAt:null,finishedAt:new Date(),vehiclesSynced:0,
-   error:error.message||String(error),nextRetryAt
-  });
+  const durationMs=Date.now()-startedAt.getTime();
+  const message=String(error.message||'GPS sync failed');
+  try{
+   await M.CronSyncLog.create({
+    startedAt,finishedAt:new Date(),success:false,status:'failed',
+    vehiclesSynced:0,durationMs,errorMessage:message
+   });
+  }catch(logError){
+   console.error('[gps-sync] Could not save cron request log',{message:logError.message});
+  }
+  console.error('[gps-sync] Cron sync failed',{message});
+  return res.status(500).json({ok:false,synced:0,durationMs,error:message});
  }
 };
 app.get('/api/sync/cron',cronSyncHandler);
-app.post('/api/sync/cron',cronSyncHandler);
 app.use('/uploads',express.static(path.join(__dirname,'uploads')));
 
 const isCoordinateText=value=>typeof value==='string'&&/^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/.test(value);
@@ -367,6 +362,7 @@ async function ensureInitialized(){
    console.log('MongoDB Atlas connected successfully');
    await M.SikkaAiChat.createIndexes().catch(()=>{});
    await M.GpsSyncLock.createIndexes().catch(()=>{});
+   await M.CronSyncLog.createIndexes();
    await M.SyncStatus.createIndexes();
    await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY},{$setOnInsert:{isSyncing:false,lastError:''}},{upsert:true});
    await M.GeocodeRequestSlot.createIndexes();
@@ -1216,6 +1212,7 @@ function syncPermission(req,res,next){
   hasPermission(req.user.perms,'GPS Track','edit',req.user.isAdmin))return next();
  return res.status(403).json({error:'GPS Sync permission required'});
 }
+app.use('/api/scheduler',createSchedulerRouter({auth,requireAdmin}));
 app.post('/api/sync',auth,syncPermission,async(req,res)=>{
  try{
   const result=await runSync('MANUAL');
@@ -2163,7 +2160,7 @@ async function startGpsSyncScheduler(){
 async function start(){
  const missing=[];
  if(!String(process.env.MONGO_URI||process.env.MONGODB_URI||'').trim())missing.push('MONGO_URI or MONGODB_URI');
- for(const name of ['JWT_SECRET','ADMIN_USERNAME','ADMIN_PASSWORD']){
+ for(const name of ['JWT_SECRET','ADMIN_USERNAME','ADMIN_PASSWORD','CRONJOB_API_KEY']){
   if(!String(process.env[name]||'').trim())missing.push(name);
  }
  if(missing.length){

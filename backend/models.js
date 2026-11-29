@@ -150,6 +150,13 @@ const syncLogSchema=new mongoose.Schema({
 },{timestamps:true});
 syncLogSchema.index({type:1,startedAt:-1});
 syncLogSchema.index({success:1,finishedAt:-1});
+const cronSyncLogSchema=new mongoose.Schema({
+ startedAt:{type:Date,required:true},finishedAt:{type:Date,required:true},
+ success:{type:Boolean,required:true},status:{type:String,enum:['success','failed','skipped'],required:true},
+ vehiclesSynced:{type:Number,default:0},durationMs:{type:Number,required:true},
+ errorMessage:{type:String,default:''}
+},{timestamps:true,collection:'syncLogs'});
+cronSyncLogSchema.index({startedAt:-1});
 const gpsSyncConfigurationSchema=new mongoose.Schema({
  key:{type:String,required:true,unique:true},
  enabled:{type:Boolean,default:true},
@@ -270,7 +277,8 @@ module.exports={
  VehiclePlantStay:mongoose.model('VehiclePlantStay',staySchema),VehiclePlan:mongoose.model('VehiclePlan',planSchema),
  GpsProviderStatus:mongoose.model('GpsProviderStatus',providerStatusSchema),
  GpsSetting:mongoose.model('GpsSetting',gpsSettingSchema,'gps_settings'),
- SyncLog:mongoose.model('SyncLog',syncLogSchema),ShareLink:mongoose.model('ShareLink',shareSchema),
+ SyncLog:mongoose.model('SyncLog',syncLogSchema),CronSyncLog:mongoose.model('CronSyncLog',cronSyncLogSchema),
+ ShareLink:mongoose.model('ShareLink',shareSchema),
  GpsSyncConfiguration:mongoose.model('GpsSyncConfiguration',gpsSyncConfigurationSchema,'gps_sync_configuration'),
  AppSetting:mongoose.model('AppSetting',appSettingSchema),AuditLog:mongoose.model('AuditLog',auditSchema),
  GeocodeCache:mongoose.model('GeocodeCache',geocodeCacheSchema),

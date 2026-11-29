@@ -100,8 +100,9 @@ Use the root `npm run build` command and set the Output Directory to
 variables in Vercel for every required environment: `MONGO_URI` (or
 `MONGODB_URI`), `MONGODB_DB_NAME`, `JWT_SECRET`, `ADMIN_USERNAME`,
 `ADMIN_PASSWORD`, `WHEELSEYE_API_TOKEN` (plus `WHEELSEYE_API_URL` if needed),
-`CRON_SECRET`, and `GOOGLE_GEOCODING_API_KEY` for primary Google reverse
-geocoding. The backend can use Nominatim and Overpass without a key; set
+`CRON_SECRET`, `CRONJOB_API_KEY`, `CRONJOB_API_BASE`, `CRONJOB_JOB_ID`, and
+`GOOGLE_GEOCODING_API_KEY` for primary Google reverse geocoding. The backend
+can use Nominatim and Overpass without a key; set
 `GEOCODER_USER_AGENT` and optionally configure the endpoint overrides described
 above. The offline GeoNames address lookup requires no geocoder key.
 The frontend uses same-origin `/api` by default; only set the build-time
@@ -109,13 +110,11 @@ The frontend uses same-origin `/api` by default; only set the build-time
 `ALLOWED_ORIGINS` to a comma-separated list of exact trusted origins if the API
 is called from a different domain; do not use `*`.
 
-Vercel Functions do not keep a persistent scheduler process. Configure a
-cron-job.org job to request `https://<your-domain>/api/sync/cron` every 30
-minutes using the `GET` method and the header
-`Authorization: Bearer <CRON_SECRET>`. Set `CRON_SECRET` in the Vercel
-environment and in cron-job.org's request header. The endpoint updates the
-persisted scheduler heartbeat and schedule used by the dashboard countdown.
-If scheduled calls stop, the UI reports Auto Sync as inactive.
+Vercel Functions do not keep a persistent scheduler process. The Dashboard
+reads the actual cron-job.org job schedule, next execution, and recent history;
+the countdown is based on the returned `nextExecution` timestamp. Scheduler
+status and controls are admin-only, and cron-job.org API credentials remain on
+the backend.
 
 Generate a strong `CRON_SECRET` locally with:
 
@@ -124,10 +123,25 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
 Keep the value private; do not put it in source control or frontend variables.
+Add the same generated secret to `backend/.env`, Vercel, and the cron-job.org
+job's `x-cron-secret` header. The protected endpoint is
+`GET https://fleet.sikkaind.com/api/sync/cron`; it fetches real WheelsEye GPS
+data, uses the shared ten-minute stale-lock protection, and records each cron
+request in MongoDB's `syncLogs` collection.
+
+After adding a rotated cron-job.org API key to `backend/.env`, configure job
+8956892 (URL, GET method, and secret header) from the repository root:
+
+```powershell
+node backend/scripts/configureCronJob.js
+node backend/scripts/testCronJobOrg.js
+```
+
+The test script prints only the job title, enabled state, and next execution;
+it never prints the API key. `CRONJOB_API_BASE` should be
+`https://api.cron-job.org`, and `CRONJOB_JOB_ID` should be `8956892`.
 Vercel's API function is configured for a maximum 300-second execution, subject
-to the current Vercel plan's limits and usage. If an already-running persistent
-backend scheduler has a healthy heartbeat in the shared database, the external
-trigger will not start a second synchronization. Do not deploy an additional
+to the current Vercel plan's limits and usage. Do not deploy an additional
 Render worker for this setup.
 
 Icon uploads are stored in MongoDB when running on Vercel (up to 1 MB per image).
