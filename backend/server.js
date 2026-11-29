@@ -1,8 +1,42 @@
-require('dotenv').config({path:require('path').join(__dirname,'.env')});
-const cronJobApiKey=String(process.env.CRONJOB_API_KEY||'').trim();
-console.info('[startup] cron-job.org API key configuration',{
- present:Boolean(cronJobApiKey),length:cronJobApiKey.length
+const {getCronJobOrgConfig,getCronSecret}=require('./config/env');
+const cronJobConfig=getCronJobOrgConfig();
+const startupEnvConfigured=name=>Boolean(String(process.env[name]||'').trim().replace(/^['"]+|['"]+$/g,'').trim());
+console.info('[startup] Scheduler configuration',{
+ cronJobOrgApiKeyConfigured:Boolean(cronJobConfig.apiKey),
+ cronJobOrgApiBaseConfigured:Boolean(cronJobConfig.apiBase),
+ cronJobOrgJobIdConfigured:Boolean(cronJobConfig.jobId),
+ cronSecretConfigured:Boolean(getCronSecret()),
+ mode:process.env.VERCEL?'external':'persistent'
 });
+const wheelseyeUrlConfigured=startupEnvConfigured('WHEELSEYE_API_URL');
+const wheelseyeTokenConfigured=startupEnvConfigured('WHEELSEYE_API_TOKEN');
+console.info('[startup] WheelsEye configuration',{
+ apiUrlConfigured:wheelseyeUrlConfigured,apiTokenConfigured:wheelseyeTokenConfigured
+});
+if(!wheelseyeUrlConfigured||!wheelseyeTokenConfigured){
+ console.warn('[startup] WheelsEye sync requires WHEELSEYE_API_URL and WHEELSEYE_API_TOKEN');
+}
+const fleetxLoginConfigured=['FLEETX_LOGIN_URL','FLEETX_LIVE_URL','FLEETX_BASIC_AUTH',
+ 'FLEETX_USERNAME','FLEETX_PASSWORD'].every(startupEnvConfigured);
+console.info('[startup] FleetX configuration',{
+ loginUrlConfigured:startupEnvConfigured('FLEETX_LOGIN_URL'),
+ liveUrlConfigured:startupEnvConfigured('FLEETX_LIVE_URL'),
+ byNumberUrlConfigured:startupEnvConfigured('FLEETX_BY_NUMBER_URL'),
+ historyUrlConfigured:startupEnvConfigured('FLEETX_HISTORY_URL'),
+ basicAuthConfigured:startupEnvConfigured('FLEETX_BASIC_AUTH'),
+ usernameConfigured:startupEnvConfigured('FLEETX_USERNAME'),
+ passwordConfigured:startupEnvConfigured('FLEETX_PASSWORD'),
+ tokenConfigured:startupEnvConfigured('FLEETX_TOKEN')
+});
+if(!fleetxLoginConfigured){
+ console.warn('[startup] FleetX sync is not configured; WheelsEye sync and stored GPS history remain available');
+}
+if(!cronJobConfig.apiKey||!cronJobConfig.apiBase||!cronJobConfig.jobId){
+ console.warn('[startup] External cron-job.org status is unlinked; GPS sync remains available via CRON_SECRET or the internal scheduler');
+}
+if(getCronSecret().length<32){
+ console.warn('[startup] Protected external GPS sync triggers require a CRON_SECRET of at least 32 characters');
+}
 const express=require('express');
 const mongoose=require('mongoose');
 const bcrypt=require('bcryptjs');
@@ -24,7 +58,11 @@ const {normalizePermissions,hasPermission}=require('./permissions');
 const createSchedulerRouter=require('./routes/schedulerRoutes');
 const reverseGeocoding=require('./services/reverseGeocodingService');
 const wheelseyeService=require('./services/wheelseyeService');
+const fleetxService=require('./services/fleetxService');
 const {mapProviderPayload}=require('./services/gpsProviderData');
+const {
+ GPS_PROVIDERS,vehicleGpsProviders,primaryGpsProvider
+}=require('./services/gpsProviders');
 const {
  persistMatchedRecords,partitionProviderRecords,aggregateSyncOutcome
 }=require('./services/gpsSyncOutcome');
@@ -34,6 +72,7 @@ const {aiChatRequestValidators,getAiChatValidationError}=require('./services/aiC
 const historyRetention=require('./jobs/historyRetention');
 const {backfillPlanActors}=require('./services/planActorBackfill');
 const {getActivePlanExpiryFilter,setPlanExpiryAfterPlantExit}=require('./services/planExpiry');
+const {getPlantRadiusMeters}=require('./services/plantGeofence');
 const {
  GPS_SYNC_INTERVAL_MS,GPS_SYNC_RETRY_MS,GPS_SYNC_HEARTBEAT_MS,
  isGpsSchedulerHealthy,isGpsSchedulerSecretValid,
@@ -71,8 +110,8 @@ app.use(cookieParser());
 app.get('/',(_req,res)=>res.json({ok:true,service:'Sikka Fleet API'}));
 app.get('/api/health',(_req,res)=>res.json({ok:true}));
 const cronSyncHandler=async(req,res)=>{
- const configuredSecret=String(process.env.CRON_SECRET||'');
- if(!configuredSecret)return res.status(500).json({error:'CRON_SECRET is not configured on the server'});
+ const configuredSecret=getCronSecret();
+ if(configuredSecret.length<32)return res.status(503).json({error:'CRON_SECRET must be configured to trigger GPS sync'});
  const match=String(req.get('authorization')||'').match(/^Bearer\s+(.+)$/i);
  const candidate=match?.[1]||req.get('x-cron-secret')||'';
  if(!isGpsSchedulerSecretValid(candidate,configuredSecret)){
@@ -81,7 +120,10 @@ const cronSyncHandler=async(req,res)=>{
  const startedAt=new Date();
  try{
   await ensureInitialized();
-  const result=await runSync('AUTO');
+  const requestedSource=String(req.get('x-sync-source')||'').trim().toLowerCase();
+  const triggerSource=['cron-job.org','github-actions'].includes(requestedSource)
+   ?requestedSource:'external-scheduler';
+  const result=await runSync('AUTO',{triggerSource});
   const durationMs=Date.now()-startedAt.getTime();
   const skipped=!result.started;
   const success=skipped||Boolean(result.success);
@@ -92,7 +134,7 @@ const cronSyncHandler=async(req,res)=>{
    errorMessage:skipped?'Sync already running':success?'':String(result.error||result.message||'GPS sync failed')
   });
   if(!success)return res.status(500).json({
-   ok:false,synced,durationMs,error:String(result.error||result.message||'GPS sync failed')
+   ok:false,synced,durationMs,error:'GPS synchronization did not complete'
   });
   return res.status(200).json({
    ok:true,synced,durationMs,...(skipped?{skipped:'already running'}:{})
@@ -109,7 +151,7 @@ const cronSyncHandler=async(req,res)=>{
    console.error('[gps-sync] Could not save cron request log',{message:logError.message});
   }
   console.error('[gps-sync] Cron sync failed',{message});
-  return res.status(500).json({ok:false,synced:0,durationMs,error:message});
+  return res.status(500).json({ok:false,synced:0,durationMs,error:'GPS synchronization did not complete'});
  }
 };
 app.get('/api/sync/cron',cronSyncHandler);
@@ -159,10 +201,10 @@ function queueVehicleAddressLookup(row){
   const fields=addressFields(resolved);
   await Promise.all([
    M.VehicleLiveStatus.updateOne({
-    vehicleNumber:row.vehicleNumber,lat:row.lat,lng:row.lng,gpsTime:row.gpsTime
+    vehicleNumber:row.vehicleNumber,provider:row.provider,lat:row.lat,lng:row.lng,gpsTime:row.gpsTime
    },{$set:fields}),
    M.VehicleLocationHistory.updateOne({
-    vehicleNumber:row.vehicleNumber,gpsTime:row.gpsTime,provider:'Wheelseye'
+    vehicleNumber:row.vehicleNumber,gpsTime:row.gpsTime,provider:row.provider
    },{$set:fields})
   ]);
  }).catch(error=>console.warn(`Reverse geocoding failed for ${row.vehicleNumber}: ${error.message}`));
@@ -179,10 +221,10 @@ async function resolveStoredVehicleAddress(record){
    const fields=addressFields(null);
    await Promise.all([
     M.VehicleLiveStatus.updateOne({
-     vehicleNumber:record.vehicleNumber,provider:'Wheelseye',lat:record.lat,lng:record.lng,gpsTime:record.gpsTime
+     vehicleNumber:record.vehicleNumber,provider:record.provider||'Wheelseye',lat:record.lat,lng:record.lng,gpsTime:record.gpsTime
     },{$set:fields}),
     M.VehicleLocationHistory.updateOne({
-     vehicleNumber:record.vehicleNumber,provider:'Wheelseye',gpsTime:record.gpsTime
+     vehicleNumber:record.vehicleNumber,provider:record.provider||'Wheelseye',gpsTime:record.gpsTime
     },{$set:fields})
    ]);
    return {...record,...fields,addressEnrichmentPending:false};
@@ -193,10 +235,10 @@ async function resolveStoredVehicleAddress(record){
   });
   await Promise.all([
    M.VehicleLiveStatus.updateOne({
-    vehicleNumber:record.vehicleNumber,provider:'Wheelseye',lat:record.lat,lng:record.lng,gpsTime:record.gpsTime
+    vehicleNumber:record.vehicleNumber,provider:record.provider||'Wheelseye',lat:record.lat,lng:record.lng,gpsTime:record.gpsTime
    },{$set:fields}),
    M.VehicleLocationHistory.updateOne({
-    vehicleNumber:record.vehicleNumber,provider:'Wheelseye',gpsTime:record.gpsTime
+    vehicleNumber:record.vehicleNumber,provider:record.provider||'Wheelseye',gpsTime:record.gpsTime
    },{$set:fields})
   ]);
   return {
@@ -242,7 +284,8 @@ const GPS_SYNC_LOCK_TTL_MS=90000;
 const GPS_SYNC_LOCK_RENEW_MS=20000;
 const SYNC_STATUS_KEY='gps-sync';
 const GPS_PROVIDER_DEFAULTS={
- Wheelseye:{url:'https://api.wheelseye.com/currentLoc',environmentVariable:'WHEELSEYE_API_URL',credentialsReference:'WHEELSEYE_API_TOKEN'}
+ Wheelseye:{credentialsReference:'WHEELSEYE_API_URL,WHEELSEYE_API_TOKEN'},
+ FleetX:{credentialsReference:'FLEETX_LOGIN_URL,FLEETX_LIVE_URL,FLEETX_BASIC_AUTH,FLEETX_USERNAME,FLEETX_PASSWORD'}
 };
 let syncing=false,syncScheduler=null;
 
@@ -281,10 +324,7 @@ function requireAdmin(req,res,next){
 }
 
 function vehicleHasProvider(vehicle,provider){
- const normalizeProvider=value=>String(value||'').trim().toUpperCase();
- const target=normalizeProvider(provider);
- return normalizeProvider(vehicle.gpsLink)===target||
-  (vehicle.gpsProviders||[]).some(link=>normalizeProvider(link.name)===target);
+ return primaryGpsProvider(vehicle)===provider;
 }
 
 function uniqueRegistryVehicles(records){
@@ -297,36 +337,14 @@ function uniqueRegistryVehicles(records){
  );
 }
 
-function defaultProviderUrl(provider){
- const settings=GPS_PROVIDER_DEFAULTS[provider];
- const url=new URL(process.env[settings.environmentVariable]||settings.url);
- url.username='';
- url.password='';
- for(const key of [...url.searchParams.keys()])if(/token|secret|password|authorization|api.?key/i.test(key))url.searchParams.delete(key);
- return url.toString();
-}
-
 async function seedGpsSettings(){
+ await M.GpsSetting.collection.updateMany({baseUrl:{$exists:true}},{$unset:{baseUrl:''}});
  for(const [provider,defaults] of Object.entries(GPS_PROVIDER_DEFAULTS)){
   await M.GpsSetting.findOneAndUpdate({provider},{$setOnInsert:{
-   provider,enabled:true,baseUrl:defaultProviderUrl(provider),
-   credentialsReference:defaults.credentialsReference,
+   provider,enabled:true,credentialsReference:defaults.credentialsReference,
    lastSyncStatus:'Disconnected',lastSyncError:''
   }},{upsert:true,returnDocument:'after'});
  }
-}
-
-function validateProviderUrl(provider,value){
- let url;
- try{url=new URL(String(value||''))}
- catch{return null}
- if(url.protocol!=='https:'||url.username||url.password)return null;
- const settings=GPS_PROVIDER_DEFAULTS[provider];
- const configuredOrigin=new URL(process.env[settings.environmentVariable]||settings.url).origin;
- const defaultOrigin=new URL(settings.url).origin;
- if(url.origin!==configuredOrigin&&url.origin!==defaultOrigin)return null;
- if([...url.searchParams.keys()].some(key=>/token|secret|password|authorization|api.?key/i.test(key)))return null;
- return url.toString();
 }
 
 function getProviderVehicleId(vehicle,provider){
@@ -364,6 +382,8 @@ async function ensureInitialized(){
    await M.GpsSyncLock.createIndexes().catch(()=>{});
    await M.CronSyncLog.createIndexes();
    await M.SyncStatus.createIndexes();
+   await M.GpsSyncRun.createIndexes();
+   await recoverStaleGpsSyncRuns();
    await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY},{$setOnInsert:{isSyncing:false,lastError:''}},{upsert:true});
    await M.GeocodeRequestSlot.createIndexes();
    await M.GpsSyncConfiguration.createIndexes();
@@ -429,7 +449,7 @@ async function getGpsSyncStatus(now=new Date()){
   M.SyncLog.findOne({type:'manual'}).sort({finishedAt:-1}).lean(),
   M.SyncLog.findOne({type:'auto',finishedAt:{$exists:true}}).sort({finishedAt:-1}).lean(),
   M.GpsSyncLock.findOne({key:GPS_SYNC_LOCK_KEY,lockUntil:{$gt:now}}).lean(),
-  M.VehicleLiveStatus.findOne({provider:'Wheelseye',syncedAt:{$exists:true}}).sort({syncedAt:-1}).select('syncedAt').lean(),
+  M.VehicleLiveStatus.findOne({provider:{$in:GPS_PROVIDERS},syncedAt:{$exists:true}}).sort({syncedAt:-1}).select('syncedAt').lean(),
   M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean(),
   M.SyncStatus.findOne({key:SYNC_STATUS_KEY}).lean()
  ]);
@@ -440,12 +460,11 @@ async function getGpsSyncStatus(now=new Date()){
  );
  const schedulerHealthy=isGpsSchedulerHealthy(now,syncConfig);
  const autoSyncActive=schedulerHealthy;
- const wheelseyeCycle=lastCycle?.result?.Wheelseye;
- const lastCycleErrors=Array.isArray(wheelseyeCycle?.errors)
-  ?wheelseyeCycle.errors.map(error=>({provider:'Wheelseye',...error}))
-  :[];
+ const lastCycleErrors=Object.entries(lastCycle?.result||{})
+  .filter(([provider,entry])=>GPS_PROVIDERS.includes(provider)&&Array.isArray(entry?.errors))
+  .flatMap(([provider,entry])=>entry.errors.map(error=>({provider,...error})));
  const failureMessage=persistedStatus?.lastError||lastCycle?.result?.message||
-  lastCycle?.result?.error||wheelseyeCycle?.message||'';
+  lastCycle?.result?.error||'';
  const status=active?'Sync In Progress':lastCycle?.status==='Skipped'?'Sync Skipped':lastCycle
   ?lastCycle.success?'Sync Successful':'Sync Failed'
   :autoSyncActive?'Scheduler Active':'Scheduler Inactive';
@@ -487,6 +506,76 @@ async function getGpsSyncStatus(now=new Date()){
  };
 }
 
+function publicGpsSyncStatus(status,now=new Date()){
+ const intervalMs=Math.max(1,Number(status?.syncIntervalMinutes)||30)*60*1000;
+ const lastSyncAt=status?.lastSyncAt||null;
+ const lastAutoSyncAt=status?.lastAutoSyncAt||null;
+ const nextSyncAt=status?.nextAutoSyncAt||
+  (lastAutoSyncAt?new Date(new Date(lastAutoSyncAt).getTime()+intervalMs):
+   lastSyncAt?new Date(new Date(lastSyncAt).getTime()+intervalMs):null);
+ const summary=status?.lastSyncSummary||{};
+ return {
+  isSyncing:Boolean(status?.isSyncing),
+  lastSyncAt,
+  lastSyncStatus:status?.lastSyncStatus||null,
+  lastSuccessfulSyncAt:status?.lastSuccessfulSyncAt||null,
+  lastManualSyncAt:status?.lastManualSyncAt||null,
+  totalVehiclesSynced:Number(status?.totalVehiclesSynced)||0,
+  failedVehicleCount:Number(status?.failedVehicleCount)||0,
+  gpsDataLastUpdated:status?.gpsDataLastUpdated||null,
+  nextSyncAt,
+  syncSummary:{
+   activeRegisteredVehicles:Number(summary.activeRegisteredVehicles)||0,
+   successfullySyncedVehicles:Number(summary.successfullySyncedVehicles)||0,
+   activeVehiclesWithoutGpsData:Number(summary.activeVehiclesWithoutGpsData)||0,
+   inactiveVehiclesSkipped:Number(summary.inactiveVehiclesSkipped)||0,
+   unregisteredGpsRecordsIgnored:Number(summary.unregisteredGpsRecordsIgnored)||0,
+   actualErrors:Number(summary.actualErrors)||0
+  },
+  serverTime:now
+ };
+}
+
+function publicSyncResponse(result){
+ const summary=result?.result?.syncSummary||{};
+ return {
+  started:result?.started!==false,
+  success:Boolean(result?.success),
+  finishedAt:result?.finishedAt||null,
+  totalVehiclesSynced:Number(result?.totalVehiclesSynced)||0,
+  failedVehicleCount:Number(result?.failedVehicleCount)||0,
+  syncSummary:{
+   activeRegisteredVehicles:Number(summary.activeRegisteredVehicles)||0,
+   successfullySyncedVehicles:Number(summary.successfullySyncedVehicles)||0,
+   activeVehiclesWithoutGpsData:Number(summary.activeVehiclesWithoutGpsData)||0,
+   inactiveVehiclesSkipped:Number(summary.inactiveVehiclesSkipped)||0,
+   unregisteredGpsRecordsIgnored:Number(summary.unregisteredGpsRecordsIgnored)||0,
+   actualErrors:Number(summary.actualErrors)||0
+  },
+  message:result?.started===false
+   ?'A GPS synchronization is already running'
+   :result?.success?'GPS synchronization completed':'GPS synchronization did not complete'
+ };
+}
+
+async function recoverStaleGpsSyncRuns(now=new Date()){
+ const staleBefore=new Date(now.getTime()-10*60*1000);
+ const recoveryMessage='GPS sync run timed out; stale run recovered';
+ await Promise.all([
+  M.GpsSyncRun.updateMany({
+   status:'running',startedAt:{$lt:staleBefore}
+  },{$set:{
+   status:'failed',finishedAt:now,lastError:recoveryMessage,errorCount:1
+  }}),
+  M.SyncStatus.updateOne({
+   key:SYNC_STATUS_KEY,isSyncing:true,syncStartedAt:{$lt:staleBefore}
+  },{$set:{
+   isSyncing:false,lastSyncAt:now,lastSyncStatus:'Failed',lastError:recoveryMessage,
+   lastStatus:'failed',lastErrorMessage:recoveryMessage,errorCount:1
+  }})
+ ]);
+}
+
 async function acquireGpsSyncLock(owner,now,type){
  try{
   const lock=await M.GpsSyncLock.findOneAndUpdate({
@@ -501,12 +590,18 @@ async function acquireGpsSyncLock(owner,now,type){
  }
 }
 
-async function logSkippedSync(type,reason,at=new Date()){
+async function logSkippedSync(type,reason,at=new Date(),triggerSource='internal-scheduler'){
  const finishedAt=new Date();
- await M.SyncLog.create({
-  type,startedAt:at,finishedAt,result:{reason},success:false,status:'Skipped',
-  errorDetails:[{message:reason}]
- });
+ await Promise.all([
+  M.SyncLog.create({
+   type,startedAt:at,finishedAt,result:{reason},success:false,status:'Skipped',
+   errorDetails:[{message:reason}]
+  }),
+  M.GpsSyncRun.create({
+   startedAt:at,finishedAt,status:'skipped',lastError:reason,
+   syncedCount:0,skippedCount:1,errorCount:0,triggerSource
+  })
+ ]);
  return {started:false,reason,finishedAt};
 }
 
@@ -514,6 +609,9 @@ async function runSync(type='manual',options={}){
  const attemptedAt=new Date();
  const normalizedType=String(type).toLowerCase()==='auto'?'auto':'manual';
  const statusType=normalizedType.toUpperCase();
+ const triggerSource=String(options.triggerSource||(
+  normalizedType==='auto'?'internal-scheduler':'manual'
+ )).trim();
  const isRetry=options.retry===true;
  if(syncing){
   const activeStatus=await M.SyncStatus.findOne({key:SYNC_STATUS_KEY}).lean();
@@ -521,14 +619,15 @@ async function runSync(type='manual',options={}){
    syncing=false;
   }
  }
- if(syncing)return logSkippedSync(normalizedType,'Sync already running',attemptedAt);
+ if(syncing)return logSkippedSync(normalizedType,'Sync already running',attemptedAt,triggerSource);
  syncing=true;
  const owner=crypto.randomUUID();
  let lockAcquired=false,statusAcquired=false,lockLost=false,heartbeat=null;
+ let runRecord=null;
  let cycleStartedAt=attemptedAt,cycleFinishedAt=null,cycleSucceeded=false;
  let cycleFailureMessage='';
  let finalProviderResults={};
- let gpsPersistence=null;
+ const gpsPersistences={};
  let registeredVehicleCount=0,synchronizedVehicleCount=0,failedVehicleCountForLog=0;
  const activeRegistryNumbers=new Set();
  const reportedActiveNumbers=new Set();
@@ -562,14 +661,22 @@ async function runSync(type='manual',options={}){
    ]
   },{$set:{isSyncing:true,syncStartedAt:attemptedAt,lastSyncType:statusType,lastError:''}},
   {returnDocument:'after'});
-  if(!statusLock)return await logSkippedSync(normalizedType,'Sync already running',attemptedAt);
+  if(!statusLock)return await logSkippedSync(normalizedType,'Sync already running',attemptedAt,triggerSource);
   statusAcquired=true;
   lockAcquired=await acquireGpsSyncLock(owner,attemptedAt,normalizedType);
   if(!lockAcquired){
    await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY,syncStartedAt:attemptedAt},{$set:{isSyncing:false}});
    statusAcquired=false;
-   return await logSkippedSync(normalizedType,'Another backend instance is running GPS sync',attemptedAt);
+  return await logSkippedSync(normalizedType,'Another backend instance is running GPS sync',attemptedAt,triggerSource);
   }
+  await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY,syncStartedAt:attemptedAt},{$set:{
+  lastRunAt:attemptedAt,lastStatus:'running',lastErrorMessage:'',syncedCount:0,
+  skippedCount:0,errorCount:0,triggerSource
+  }});
+  runRecord=await M.GpsSyncRun.create({
+  startedAt:attemptedAt,status:'running',lastError:'',syncedCount:0,
+  skippedCount:0,errorCount:0,triggerSource
+  });
   heartbeat=setInterval(async()=>{
    try{
     const update=await M.GpsSyncLock.updateOne({key:GPS_SYNC_LOCK_KEY,owner},{
@@ -601,25 +708,36 @@ async function runSync(type='manual',options={}){
   let registryVehicles=uniqueRegistryVehicles(registryRows);
   let activeVehicles=registryVehicles.filter(vehicle=>vehicle.status==='Active');
   registeredVehicleCount=activeVehicles.length;
-  const savedProviderSettings=await M.GpsSetting.find({provider:'Wheelseye'}).lean();
+  const savedProviderSettings=await M.GpsSetting.find({provider:{$in:GPS_PROVIDERS}}).lean();
   const providerSettingsByName=new Map(savedProviderSettings.map(setting=>[setting.provider,setting]));
   const synchronizedRegisteredNumbers=new Set();
+  const synchronizedNumbersByProvider=new Map();
   const result={};
   const providers=[
-   {name:'Wheelseye',fetch:baseUrl=>wheelseyeService.fetchLive({baseUrl})}
+   {name:'Wheelseye',fetch:()=>wheelseyeService.fetchLive()},
+   {name:'FleetX',fetch:()=>fleetxService.fetchLive()}
   ];
-  const eligibleRegistryNumbers=new Set();
-  console.error('[gps-sync] request started',{type:normalizedType,provider:'Wheelseye'});
-  const providerResponsesByName=new Map(await Promise.all(providers.map(async provider=>{
-   const settings=providerSettingsByName.get(provider.name);
-   if(settings?.enabled===false)return [provider.name,{skipped:true}];
-   try{
-    const response=await retryProviderRequest(provider.name,()=>provider.fetch(settings?.baseUrl));
-    return [provider.name,{response}];
-   }catch(error){
-    return [provider.name,{error}];
+  const eligibleRegistryNumbersByProvider=new Map();
+  for(const provider of providers){
+   if(!activeVehicles.some(vehicle=>vehicleHasProvider(vehicle,provider.name))){
+    continue;
    }
-  })));
+   console.error('[gps-sync] request started',{type:normalizedType,provider:provider.name});
+  }
+  const providerSettlements=await Promise.allSettled(providers.map(async provider=>{
+   if(!activeVehicles.some(vehicle=>vehicleHasProvider(vehicle,provider.name))){
+    return {skipped:true};
+   }
+   const settings=providerSettingsByName.get(provider.name);
+   if(settings?.enabled===false)return {skipped:true};
+   return {response:await retryProviderRequest(provider.name,()=>provider.fetch())};
+  }));
+  const providerResponsesByName=new Map(providers.map((provider,index)=>{
+   const settled=providerSettlements[index];
+   return [provider.name,settled.status==='fulfilled'
+    ?settled.value
+    :{error:settled.reason}];
+  }));
   registryRows=await M.Vehicle.find({})
    .select('vehicleNumber normalizedVehicleNumber gpsLink gpsProviders status updatedAt createdAt').lean();
   registryVehicles=uniqueRegistryVehicles(registryRows);
@@ -637,12 +755,32 @@ async function runSync(type='manual',options={}){
    const vehiclesByNumber=new Map(registered.map(vehicle=>[normalizeNumber(vehicle.vehicleNumber),vehicle]));
    const registeredNumbers=registered.map(vehicle=>normalizeNumber(vehicle.vehicleNumber));
    const providerActiveNumbers=new Set(registeredNumbers);
-   for(const number of registeredNumbers)eligibleRegistryNumbers.add(number);
+   const providerSynchronizedNumbers=new Set();
+   synchronizedNumbersByProvider.set(p.name,providerSynchronizedNumbers);
+   const eligibleRegistryNumbers=new Set(registeredNumbers);
+   eligibleRegistryNumbersByProvider.set(p.name,eligibleRegistryNumbers);
    const errorDetails=[];
    let receivedActiveCount=0,syncedActiveCount=0,unavailableActiveCount=registered.length;
    let inactiveSkippedCount=0,unregisteredIgnoredCount=0;
    const providerResult={enabled:providerSettings?.enabled!==false,ok:false,status:'failed',
     returnedVehicles:0,validRecords:0,rejected:{},reason:'',actualErrorCount:0};
+   if(registered.length===0){
+    providerResult.ok=true;
+    providerResult.status='skipped';
+    providerResult.reason=`No active vehicles are linked to ${p.name}`;
+    providerResult.syncSummary={
+     activeRegisteredVehicles:0,successfullySyncedVehicles:0,
+     activeVehiclesWithoutGpsData:0,inactiveVehiclesSkipped:0,
+     unregisteredGpsRecordsIgnored:0,actualErrors:0
+    };
+    result[p.name]={
+     status:'Skipped',count:0,syncedCount:0,failedCount:0,
+     actualErrorCount:0,syncSummary:providerResult.syncSummary,
+     message:providerResult.reason
+    };
+    finalProviderResults[p.name]=providerResult;
+    continue;
+   }
    if(providerSettings?.enabled===false){
     const disabledAt=new Date();
     await M.GpsProviderStatus.findOneAndUpdate({provider:p.name},{$set:{
@@ -675,6 +813,9 @@ async function runSync(type='manual',options={}){
     const response=fetched?.response;
     const mapped=mapProviderPayload(response.data,p.name,{now:startedAt});
     if(!mapped.validResponse)throw new Error(`${p.name} response did not contain a vehicle records list`);
+    if(p.name==='FleetX'&&mapped.received===0&&registered.length>0){
+     throw new Error('FleetX returned no live vehicles for the configured registry');
+    }
     const rows=mapped.records;
     providerResult.ok=true;
     providerResult.returnedVehicles=mapped.received;
@@ -718,7 +859,7 @@ async function runSync(type='manual',options={}){
       vehicleNumber:vehicleNumberRegex(row.vehicleNumber)
      }).select('_id').lean();
      const previous=existing?await M.VehicleLiveStatus.findOne({
-      _id:existing._id,provider:'Wheelseye'
+      _id:existing._id,provider:p.name
      }).lean():null;
      const current=await M.Vehicle.findById(vehicle._id)
       .select('vehicleNumber status gpsLink gpsProviders').lean();
@@ -794,10 +935,11 @@ async function runSync(type='manual',options={}){
      );
      queueVehicleAddressLookup(row);
      synchronizedRegisteredNumbers.add(row.vehicleNumber);
+     providerSynchronizedNumbers.add(row.vehicleNumber);
      synchronizedVehicleCount=synchronizedRegisteredNumbers.size;
      }
     });
-    gpsPersistence=saved;
+    gpsPersistences[p.name]=saved;
     errorDetails.push(...saved.errors);
     console.error('[gps-sync] matched records',{
      provider:p.name,matched:saved.receivedNumbers.size,mismatches:saved.vehicleNumberMismatches
@@ -826,7 +968,7 @@ async function runSync(type='manual',options={}){
     for(const number of receivedAssignedNumbers)reportedActiveNumbers.add(number);
     const updatedNumbers=[...syncedNumbers];
     if(updatedNumbers.length){
-     await M.VehicleLiveStatus.updateMany({vehicleNumber:{$in:updatedNumbers}},{$set:{stale:false}});
+     await M.VehicleLiveStatus.updateMany({vehicleNumber:{$in:updatedNumbers},provider:p.name},{$set:{stale:false}});
     }
     const completedAt=new Date();
     const failedCount=unavailableActiveCount;
@@ -856,6 +998,11 @@ async function runSync(type='manual',options={}){
     await M.GpsSetting.updateOne({provider:p.name},{$set:{
      lastSyncStatus:'Connected',lastSyncError:'',lastSyncedAt:completedAt
     }});
+    if(p.name==='FleetX'){
+     console.info('[GPS sync] FleetX connection verified',{
+      status:'Connected',lastSuccessTime:completedAt,vehiclesReceived:receivedAssignedNumbers.length
+     });
+    }
     result[p.name]={
      status:'Connected',count:syncedNumbers.size,syncedCount:syncedNumbers.size,
      failedCount,vehiclesReceived:receivedAssignedNumbers.length,
@@ -893,6 +1040,11 @@ async function runSync(type='manual',options={}){
      await M.GpsSetting.updateOne({provider:p.name},{$set:{
       lastSyncStatus:'Error',lastSyncError:message,lastSyncedAt:new Date()
      }});
+     if(p.name==='FleetX'){
+      console.warn('[GPS sync] FleetX connection failed',{
+       status:'Error',httpStatus:code||null,error:message
+      });
+     }
     }catch(statusError){
      console.error(`[GPS sync] Could not persist ${p.name} failure status`,{
       message:statusError.message,stack:statusError.stack
@@ -911,14 +1063,17 @@ async function runSync(type='manual',options={}){
     finalProviderResults[p.name]=providerResult;
    }
   }
-  const failedVehicleNumbers=[...eligibleRegistryNumbers].filter(number=>!synchronizedRegisteredNumbers.has(number));
-  if(failedVehicleNumbers.length){
-   await M.VehicleLiveStatus.updateMany(
-   {provider:'Wheelseye',$or:[
-    {normalizedVehicleNumber:{$in:failedVehicleNumbers}},
-    {vehicleNumber:{$in:failedVehicleNumbers.map(vehicleNumberRegex)}}
-   ]},{$set:{stale:true}}
-   );
+  for(const [provider,eligibleNumbers] of eligibleRegistryNumbersByProvider){
+   const syncedNumbers=synchronizedNumbersByProvider.get(provider)||new Set();
+   const failedVehicleNumbers=[...eligibleNumbers].filter(number=>!syncedNumbers.has(number));
+   if(failedVehicleNumbers.length){
+    await M.VehicleLiveStatus.updateMany(
+    {provider,$or:[
+     {normalizedVehicleNumber:{$in:failedVehicleNumbers}},
+     {vehicleNumber:{$in:failedVehicleNumbers.map(vehicleNumberRegex)}}
+    ]},{$set:{stale:true}}
+    );
+   }
   }
   const finishedAt=new Date();
   const totalVehiclesSynced=synchronizedRegisteredNumbers.size;
@@ -936,7 +1091,27 @@ async function runSync(type='manual',options={}){
    unregisteredGpsRecordsIgnored:unregisteredGpsNumbersIgnored.size+unidentifiedGpsRecordsIgnored,
    actualErrors:actualSyncErrorCount
   };
-  const outcome=aggregateSyncOutcome(finalProviderResults.Wheelseye,{persistence:gpsPersistence});
+  const aggregateCycleOutcome=(geofenceError=null)=>{
+   const entries=Object.entries(finalProviderResults)
+    .filter(([,providerResult])=>providerResult?.status!=='skipped')
+    .map(([provider,providerResult])=>({
+     provider,
+     outcome:aggregateSyncOutcome(providerResult,{persistence:gpsPersistences[provider]})
+    }));
+   const successful=entries.filter(entry=>entry.outcome.success);
+   const success=entries.length===0||successful.length>0;
+   const errors=entries.filter(entry=>!entry.outcome.success)
+    .map(entry=>`${entry.provider}: ${entry.outcome.error||'GPS sync failed'}`);
+   const warnings=entries.flatMap(entry=>entry.outcome.warnings
+    .map(warning=>`${entry.provider}: ${warning}`));
+   if(geofenceError)warnings.push(`Plant/geofence update failed: ${geofenceError}`);
+   const error=success?null:errors.join('; ');
+   return {
+    success,status:success?'Successful':'Failed',error,warnings,
+    message:error||(warnings.length?warnings.join('; '):'GPS sync completed')
+   };
+  };
+  const outcome=aggregateCycleOutcome();
   const success=outcome.success;
   cycleFailureMessage=outcome.error||outcome.warnings.join('; ');
   cycleFinishedAt=finishedAt;
@@ -969,9 +1144,7 @@ async function runSync(type='manual',options={}){
      message:geofenceError,stack:error.stack
     });
    }
-   const finalOutcome=aggregateSyncOutcome(finalProviderResults.Wheelseye,{
-    geofenceError,persistence:gpsPersistence
-   });
+   const finalOutcome=aggregateCycleOutcome(geofenceError);
    await M.SyncLog.updateOne({_id:syncLog._id},{$set:{
     'result.geofenceError':geofenceError,
     'result.message':finalOutcome.message,
@@ -1003,6 +1176,13 @@ async function runSync(type='manual',options={}){
   }else{
    await recalculateGeofence();
   }
+  const skippedCount=syncSummary.inactiveVehiclesSkipped+
+   syncSummary.unregisteredGpsRecordsIgnored;
+  await M.GpsSyncRun.updateOne({_id:runRecord._id},{$set:{
+   finishedAt,status:success?'success':'failed',
+   lastError:success?'':outcome.error||outcome.message||'GPS sync failed',
+   syncedCount:totalVehiclesSynced,skippedCount,errorCount:failedVehicleCount
+  }});
   console.error('[gps-sync] finish',{
    type:normalizedType,success,totalVehiclesSynced,failedVehicleCount,
    message:outcome.message,warnings:outcome.warnings
@@ -1032,6 +1212,26 @@ async function runSync(type='manual',options={}){
    });
   }catch(logError){
    console.error('[gps-sync] Could not save failed synchronization log',{
+    type,message:logError.message,stack:logError.stack
+   });
+  }
+  const failedRunUpdate={
+   finishedAt,status:'failed',lastError:cycleFailureMessage||'GPS sync failed',
+   syncedCount:synchronizedVehicleCount,
+   skippedCount:inactiveVehicleNumbersSkipped.size+
+    unregisteredGpsNumbersIgnored.size+unidentifiedGpsRecordsIgnored,
+   errorCount:Math.max(1,failedVehicleCountForLog,actualSyncErrorCount)
+  };
+  try{
+   if(runRecord){
+    await M.GpsSyncRun.updateOne({_id:runRecord._id},{$set:failedRunUpdate});
+   }else{
+    await M.GpsSyncRun.create({
+     startedAt:attemptedAt,triggerSource,...failedRunUpdate
+    });
+   }
+  }catch(logError){
+   console.error('[gps-sync] Could not save failed run history',{
     type,message:logError.message,stack:logError.stack
    });
   }
@@ -1066,6 +1266,13 @@ async function runSync(type='manual',options={}){
     await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY},{$set:{
      isSyncing:false,lastSyncAt:finishedAt,lastSyncType:statusType,lastSyncStatus:finalStatus,
      lastError:cycleFailureMessage,
+     lastRunAt:cycleStartedAt,lastStatus:cycleSucceeded?'success':'failed',
+     lastErrorMessage:cycleFailureMessage,
+     syncedCount:synchronizedVehicleCount,
+     skippedCount:inactiveVehicleNumbersSkipped.size+
+      unregisteredGpsNumbersIgnored.size+unidentifiedGpsRecordsIgnored,
+     errorCount:Math.max(failedVehicleCountForLog,actualSyncErrorCount),
+     triggerSource,
      ...(normalizedType==='auto'?{lastAutoSyncAt:finishedAt}:{})
     }});
     await M.SyncStatus.collection.updateOne(
@@ -1094,11 +1301,11 @@ async function runSync(type='manual',options={}){
 async function updateGeofence(){
  const [active,rawLive,plants,openStays]=await Promise.all([
   M.Vehicle.find({status:'Active'}).select('vehicleNumber gpsLink gpsProviders updatedAt createdAt').lean(),
-  M.VehicleLiveStatus.find({provider:'Wheelseye',stale:{$ne:true}}).lean(),
+  M.VehicleLiveStatus.find({provider:{$in:GPS_PROVIDERS},stale:{$ne:true}}).lean(),
   M.Plant.find({status:'Active'}).lean(),
   M.VehiclePlantStay.find({exitTime:null}).lean()
  ]);
- const registered=new Set(groupByVehicleNumber(active.filter(vehicle=>vehicleHasProvider(vehicle,'Wheelseye'))).keys());
+ const registered=new Set(groupByVehicleNumber(active.filter(vehicle=>vehicleGpsProviders(vehicle).length>0)).keys());
  const livesByVehicle=groupByVehicleNumber(rawLive.filter(record=>record.unregistered!==true));
  const staysByVehicle=groupByVehicleNumber(openStays,stay=>stay.vehicle);
  for(const [vehicleNumber,records] of livesByVehicle){
@@ -1109,7 +1316,7 @@ async function updateGeofence(){
   let nearest=null,nearestDistance=Infinity;
   for(const plant of plants){
    const distance=haversine({lat:live.lat,lng:live.lng},{lat:plant.lat,lng:plant.lng});
-   if(distance<=plant.radius&&distance<nearestDistance){nearest=plant;nearestDistance=distance}
+   if(distance<=getPlantRadiusMeters(plant)&&distance<nearestDistance){nearest=plant;nearestDistance=distance}
   }
   const stays=staysByVehicle.get(vehicleNumber)||[];
   const matching=nearest
@@ -1198,10 +1405,10 @@ app.get('/api/dashboard',auth,permission('Dashboard','view'),async(req,res)=>{
   })
  ]);
  res.json({
-  plants:snapshot.plants,transit:snapshot.transit,
+  plants:snapshot.dashboard.plants,transit:snapshot.dashboard.transit,
+  registeredCount:snapshot.activeRegisteredCount,
   lastSync:syncStatus?.lastSyncAt||null,
-  nextSyncAt:syncStatus?.nextAutoSyncAt||null,syncStatus,
-  providers:snapshot.providers
+  nextSyncAt:publicGpsSyncStatus(syncStatus)?.nextSyncAt||null
  });
 });
 function allowedNumber(n){return /^[A-Z0-9]+$/.test(n)}
@@ -1212,11 +1419,13 @@ function syncPermission(req,res,next){
   hasPermission(req.user.perms,'GPS Track','edit',req.user.isAdmin))return next();
  return res.status(403).json({error:'GPS Sync permission required'});
 }
-app.use('/api/scheduler',createSchedulerRouter({auth,requireAdmin}));
+app.use('/api/scheduler',createSchedulerRouter({
+ auth,requireAdmin,models:M,recoverStale:recoverStaleGpsSyncRuns
+}));
 app.post('/api/sync',auth,syncPermission,async(req,res)=>{
  try{
   const result=await runSync('MANUAL');
-  return res.status(result.started?200:409).json(result);
+  return res.status(result.started?200:409).json(publicSyncResponse(result));
  }catch(error){
   const referenceCode=`GPS-${crypto.randomInt(1000,10000)}`;
   console.error('[gps-sync] manual request failed',{
@@ -1230,26 +1439,9 @@ app.post('/api/sync',auth,syncPermission,async(req,res)=>{
 });
 app.get('/api/sync/status',auth,permission('Dashboard','view'),async(_req,res)=>{
  const now=new Date();
- const [status,config,lastCycle]=await Promise.all([
-  M.SyncStatus.findOne({key:SYNC_STATUS_KEY}).lean(),
-  M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean(),
-  M.SyncLog.findOne({finishedAt:{$exists:true}}).sort({finishedAt:-1}).lean()
- ]);
- const syncStartedAt=new Date(status?.syncStartedAt||0).getTime();
- const isSyncing=Boolean(status?.isSyncing&&syncStartedAt<=now.getTime()&&
-  !isGpsSyncStale(status?.syncStartedAt,now));
- const schedulerActive=isGpsSchedulerHealthy(now,config);
- const lastSyncStatus=['Successful','Failed'].includes(status?.lastSyncStatus)
-  ?status.lastSyncStatus:null;
- res.json({
-  lastSyncAt:status?.lastSyncAt||null,lastSyncType:status?.lastSyncType||null,
-  lastSyncStatus,lastError:status?.lastError||'',
-  lastSyncSummary:lastCycle?.result?.syncSummary||null,
-  lastAutoSyncAt:status?.lastAutoSyncAt||null,
-  nextSyncAt:schedulerActive?getNextGpsExecutionAt(now,config||{},null):null,
-  isSyncing,syncStartedAt:status?.syncStartedAt||null,
-  schedulerStatus:schedulerActive?'Active':'Inactive',serverTime:now
- });
+ await recoverStaleGpsSyncRuns(now);
+ const status=await getGpsSyncStatus(now);
+ res.json(publicGpsSyncStatus(status,now));
 });
 
 app.get('/api/vehicles',auth,permission('Vehicle Registry','view'),async(req,res)=>{
@@ -1261,14 +1453,14 @@ app.get('/api/vehicles',auth,permission('Vehicle Registry','view'),async(req,res
  if(req.query.status)q.status=req.query.status;
  if(req.query.fleetType)q.fleetType=req.query.fleetType;
  if(req.query.provider){
-  if(req.query.provider!=='Wheelseye')return res.status(400).json({error:'Invalid GPS provider'});
-  q.$or=[{gpsLink:'Wheelseye'},{gpsProviders:{$elemMatch:{name:'Wheelseye'}}}];
+  if(!GPS_PROVIDERS.includes(req.query.provider))return res.status(400).json({error:'Invalid GPS provider'});
+  q.$or=[{gpsLink:req.query.provider},{gpsProviders:{$elemMatch:{name:req.query.provider}}}];
  }
  const page=Math.max(1,+req.query.page||1),limit=Math.max(1,Math.min(100,+req.query.limit||20));
  const found=await M.Vehicle.find(q).sort({vehicleNumber:1,status:1,updatedAt:-1,createdAt:1}).lean();
  const unique=[...groupByVehicleNumber(found).values()].map(records=>records[0]);
  const total=unique.length,items=unique.slice((page-1)*limit,page*limit);
- const live=await M.VehicleLiveStatus.find({provider:'Wheelseye'}).select('vehicleNumber gpsTime').lean();
+ const live=await M.VehicleLiveStatus.find({provider:{$in:GPS_PROVIDERS}}).select('vehicleNumber gpsTime provider').lean();
  const liveByNumber=new Map();
  for(const [vehicleNumber,records] of groupByVehicleNumber(live).entries()){
   records.sort((a,b)=>new Date(b.gpsTime||0)-new Date(a.gpsTime||0));
@@ -1276,11 +1468,15 @@ app.get('/api/vehicles',auth,permission('Vehicle Registry','view'),async(req,res
  }
  res.json({items:items.map(vehicle=>({
   ...vehicle,
-  gpsProviderDisplay:vehicleHasProvider(vehicle,'Wheelseye')?'Wheelseye':'No GPS provider',
+  gpsProviderDisplay:primaryGpsProvider(vehicle)||'No GPS provider',
   lastGps:liveByNumber.get(normalizeNumber(vehicle.vehicleNumber))?.gpsTime||null
  })),total,page,pages:Math.ceil(total/limit)});
 });
-app.post('/api/vehicles',auth,permission('Vehicle Registry','edit'),[body('vehicleNumber').trim().notEmpty(),body('fleetType').isIn(['Own Fleet','Contract Fleet']),body('gpsLink').equals('Wheelseye'),body('status').isIn(['Active','Inactive'])],async(req,res)=>{
+app.get('/api/vehicles/consistency',auth,requireAdmin,async(_req,res)=>{
+ const snapshot=await fleetSnapshotService.getOperationalSnapshot(M);
+ res.json(fleetSnapshotService.getVehicleConsistency(snapshot));
+});
+app.post('/api/vehicles',auth,permission('Vehicle Registry','edit'),[body('vehicleNumber').trim().notEmpty(),body('fleetType').isIn(['Own Fleet','Contract Fleet']),body('gpsLink').isIn(GPS_PROVIDERS),body('status').isIn(['Active','Inactive'])],async(req,res)=>{
  if(!validationResult(req).isEmpty())return res.status(400).json({error:'Invalid vehicle details'});
  const vehicleNumber=normalizeNumber(req.body.vehicleNumber);
  const match=vehicleNumberRegex(vehicleNumber);
@@ -1304,7 +1500,7 @@ app.post('/api/vehicles',auth,permission('Vehicle Registry','edit'),[body('vehic
 app.put('/api/vehicles/:id',auth,permission('Vehicle Registry','edit'),async(req,res)=>{
  const allowedFields=['vehicleNumber','fleetType','gpsLink','status','driver','mobile','plant'];
  const d=Object.fromEntries(allowedFields.filter(key=>Object.prototype.hasOwnProperty.call(req.body,key)).map(key=>[key,req.body[key]]));
- if(d.gpsLink!==undefined&&d.gpsLink!=='Wheelseye')return res.status(400).json({error:'Invalid GPS provider'});
+ if(d.gpsLink!==undefined&&!GPS_PROVIDERS.includes(d.gpsLink))return res.status(400).json({error:'Invalid GPS provider'});
  for(const key of ['driver','mobile','plant'])if(d[key]!==undefined)d[key]=String(d[key]||'').trim();
  d.updatedBy=req.user.sub;
  if(d.vehicleNumber!==undefined){
@@ -1332,12 +1528,12 @@ app.post('/api/vehicles/:id/sync',auth,syncPermission,async(req,res)=>{
  if(!vehicle)return res.status(404).json({error:'Vehicle not found'});
  if(vehicle.status!=='Active')return res.status(409).json({error:'Inactive vehicles are not synchronized'});
  const result=await runSync('manual');
- return res.status(result.started?200:409).json(result);
+ return res.status(result.started?200:409).json(publicSyncResponse(result));
 });
 app.get('/api/unregistered',auth,permission('Vehicle Registry','view'),async(req,res)=>{
  const [vehicles,records]=await Promise.all([
   M.Vehicle.find({}).select('vehicleNumber').lean(),
-  M.VehicleLiveStatus.find({unregistered:true,provider:'Wheelseye'}).sort({vehicleNumber:1,gpsTime:-1}).lean()
+  M.VehicleLiveStatus.find({unregistered:true,provider:{$in:GPS_PROVIDERS}}).sort({vehicleNumber:1,gpsTime:-1}).lean()
  ]);
  const registered=new Set(groupByVehicleNumber(vehicles).keys());
  const unique=[...groupByVehicleNumber(records).entries()]
@@ -1412,19 +1608,22 @@ app.get('/api/tracking',auth,permission('GPS Track','view'),async(req,res)=>{
  res.json({
   live:snapshot.live,registeredVehicles:snapshot.registeredVehicles,
   registeredCount:snapshot.registeredCount,summary:snapshot.summary,
-  providers:snapshot.providers,lastSync:snapshot.lastSync,syncStatus
+  syncStatus:publicGpsSyncStatus(syncStatus)
  });
 });
 app.get('/api/tracking/vehicles/:vehicleId',auth,permission('GPS Track','view'),async(req,res)=>{
  if(!mongoose.Types.ObjectId.isValid(req.params.vehicleId))return res.status(400).json({error:'Invalid vehicle ID'});
  const vehicle=await M.Vehicle.findById(req.params.vehicleId).select('vehicleNumber status gpsLink gpsProviders').lean();
- if(!vehicle||vehicle.status!=='Active')return res.status(404).json({error:'Registered vehicle not found'});
- if(!vehicleHasProvider(vehicle,'Wheelseye'))return res.status(404).json({error:'No GPS provider is configured for this vehicle'});
+ if(!vehicle)return res.status(404).json({error:'Registered vehicle not found'});
+ const provider=primaryGpsProvider(vehicle);
  const matcher=vehicleNumberRegex(vehicle.vehicleNumber);
- const [records,syncStatus]=await Promise.all([
-  M.VehicleLiveStatus.find({vehicleNumber:matcher,provider:'Wheelseye'}).sort({gpsTime:-1,syncedAt:-1}).lean(),
+ const [allRecords,syncStatus]=await Promise.all([
+  M.VehicleLiveStatus.find({vehicleNumber:matcher,provider:{$in:GPS_PROVIDERS}})
+   .sort({gpsTime:-1,syncedAt:-1}).lean(),
   getGpsSyncStatus()
  ]);
+ const providerRecords=provider?allRecords.filter(item=>item.provider===provider):[];
+ const records=providerRecords.length?providerRecords:allRecords;
  const now=new Date();
  let record=records.find(item=>{
   const timestamp=new Date(item.gpsTime||NaN).getTime();
@@ -1466,11 +1665,7 @@ app.get('/api/tracking/vehicles/:vehicleId',auth,permission('GPS Track','view'),
    heading:record.heading==null||record.heading===''||!Number.isFinite(Number(record.heading))?null:Number(record.heading),
    provider:record.provider||null,stale:!isFresh
   }:null,
-  syncStatus:{
-   status:syncStatus.status,isSyncing:syncStatus.isSyncing,
-   autoSyncActive:syncStatus.autoSyncActive,nextAutoSyncAt:syncStatus.nextAutoSyncAt,
-   lastSuccessfulSyncAt:syncStatus.lastSuccessfulSyncAt,serverTime:syncStatus.serverTime
-  }
+  syncStatus:publicGpsSyncStatus(syncStatus)
  });
 });
 app.post('/api/locations/vehicles/batch',auth,async(req,res)=>{
@@ -1485,13 +1680,13 @@ app.post('/api/locations/vehicles/batch',auth,async(req,res)=>{
  }
  if(!ids.length)return res.json({items:[]});
  const vehicles=await M.Vehicle.find({
-  _id:{$in:[...new Set(ids)]},status:'Active'
+  _id:{$in:[...new Set(ids)]}
  }).select('_id vehicleNumber gpsLink gpsProviders').lean();
- const eligible=vehicles.filter(vehicle=>vehicleHasProvider(vehicle,'Wheelseye'));
+ const eligible=vehicles;
  if(!eligible.length)return res.json({items:[]});
  const numbers=eligible.map(vehicle=>vehicleNumberRegex(vehicle.vehicleNumber));
  const liveRecords=await M.VehicleLiveStatus.find({
-  vehicleNumber:{$in:numbers},provider:'Wheelseye'
+  vehicleNumber:{$in:numbers},provider:{$in:GPS_PROVIDERS}
  }).sort({gpsTime:-1,syncedAt:-1}).lean();
  const liveByNumber=new Map();
  for(const record of liveRecords){
@@ -1519,10 +1714,11 @@ app.get('/api/locations/vehicles/:vehicleId',auth,async(req,res)=>{
  }
  if(!mongoose.Types.ObjectId.isValid(req.params.vehicleId))return res.status(400).json({error:'Invalid vehicle ID'});
  const vehicle=await M.Vehicle.findById(req.params.vehicleId).select('vehicleNumber status gpsLink gpsProviders').lean();
- if(!vehicle||vehicle.status!=='Active')return res.status(404).json({error:'Registered vehicle not found'});
- if(!vehicleHasProvider(vehicle,'Wheelseye'))return res.status(404).json({error:'No GPS provider is configured for this vehicle'});
+ if(!vehicle)return res.status(404).json({error:'Registered vehicle not found'});
  const matcher=vehicleNumberRegex(vehicle.vehicleNumber);
- let record=await M.VehicleLiveStatus.findOne({vehicleNumber:matcher,provider:'Wheelseye'})
+ let record=await M.VehicleLiveStatus.findOne({
+  vehicleNumber:matcher,provider:{$in:GPS_PROVIDERS}
+ })
   .sort({gpsTime:-1,syncedAt:-1}).lean();
  if(record){
   try{record=await resolveStoredVehicleAddress(record)}
@@ -1535,7 +1731,7 @@ app.get('/api/history/search',auth,permission('GPS Track','view'),async(req,res)
  const provider=String(req.query.provider||'');
  const from=new Date(String(req.query.from||''));
  const to=new Date(String(req.query.to||''));
- if(!vehicleNumber||provider!=='Wheelseye'||!Number.isFinite(from.getTime())||!Number.isFinite(to.getTime())||from>to||to>Date.now()){
+ if(!vehicleNumber||!GPS_PROVIDERS.includes(provider)||!Number.isFinite(from.getTime())||!Number.isFinite(to.getTime())||from>to||to>Date.now()){
   return res.status(400).json({error:'Select a valid provider, vehicle and past date range'});
  }
  const matcher=vehicleNumberRegex(vehicleNumber);
@@ -1551,7 +1747,16 @@ app.get('/api/history/search',auth,permission('GPS Track','view'),async(req,res)
 app.get('/api/history/:vehicle',auth,permission('GPS Track','view'),async(req,res)=>{
  const vehicle=normalizeNumber(req.params.vehicle);const limit=Math.min(500,+req.query.limit||200);
  const matcher=vehicleNumberRegex(vehicle);
- const rows=await M.VehicleLocationHistory.find({provider:'Wheelseye',$or:[{vehicleNumber:matcher},{vehicle:matcher}]})
+ if(req.query.provider&&!GPS_PROVIDERS.includes(req.query.provider)){
+  return res.status(400).json({error:'Invalid GPS provider'});
+ }
+ let provider=req.query.provider;
+ if(!provider){
+  const registered=await M.Vehicle.findOne({vehicleNumber:matcher,status:'Active'})
+   .select('gpsLink gpsProviders').lean();
+  provider=primaryGpsProvider(registered)||'Wheelseye';
+ }
+ const rows=await M.VehicleLocationHistory.find({provider,$or:[{vehicleNumber:matcher},{vehicle:matcher}]})
   .sort({gpsTime:-1}).limit(limit).lean();
  res.json(rows.map(r=>({...r,location:displayLocation(r)})));
 });
@@ -1644,21 +1849,12 @@ const uploadStorage=process.env.VERCEL==='1'
  :multer.diskStorage({destination:(q,f,c)=>c(null,uploadDirectory),filename:(q,f,c)=>c(null,Date.now()+'-'+f.originalname.replace(/[^a-z0-9._-]/gi,'_'))});
 const upload=multer({storage:uploadStorage,limits:{fileSize:1024*1024},fileFilter:(q,f,c)=>['image/png','image/svg+xml','image/webp'].includes(f.mimetype)?c(null,true):c(new Error('Invalid icon type'))});
 app.get('/api/gps/settings',auth,permission('GPS Track','view'),async(req,res)=>{
- const [saved,providerStatuses]=await Promise.all([
-  M.GpsSetting.find({provider:'Wheelseye'}).lean(),M.GpsProviderStatus.find({provider:'Wheelseye'}).lean()
- ]);
+ const saved=await M.GpsSetting.find({provider:{$in:GPS_PROVIDERS}}).lean();
  const settingsByProvider=new Map(saved.map(setting=>[setting.provider,setting]));
- const statusesByProvider=new Map(providerStatuses.map(status=>[status.provider,status]));
- res.json(Object.entries(GPS_PROVIDER_DEFAULTS).map(([provider,defaults])=>{
+ res.json(Object.entries(GPS_PROVIDER_DEFAULTS).map(([provider])=>{
   const setting=settingsByProvider.get(provider);
-  const status=statusesByProvider.get(provider);
   return {
-   provider,enabled:setting?.enabled!==false,
-   baseUrl:setting?.baseUrl||defaultProviderUrl(provider),
-   credentialsReference:defaults.credentialsReference,
-   lastSyncStatus:setting?.lastSyncStatus||status?.status||'Disconnected',
-   lastSyncError:setting?.lastSyncError||status?.lastErrorMessage||'',
-   lastSyncedAt:setting?.lastSyncedAt||status?.lastSuccessTime||null
+   provider,enabled:setting?.enabled!==false
   };
  }));
 });
@@ -1666,17 +1862,11 @@ app.put('/api/gps/settings/:provider',auth,permission('GPS Track','edit'),async(
  const provider=req.params.provider;
  if(!Object.prototype.hasOwnProperty.call(GPS_PROVIDER_DEFAULTS,provider))return res.status(404).json({error:'GPS provider not found'});
  if(typeof req.body.enabled!=='boolean')return res.status(400).json({error:'Provider enabled must be true or false'});
- const baseUrl=validateProviderUrl(provider,req.body.baseUrl);
- if(!baseUrl)return res.status(400).json({error:'Enter a valid HTTPS URL for this GPS provider without credentials or secret query parameters'});
  const setting=await M.GpsSetting.findOneAndUpdate({provider},{$set:{
-  enabled:req.body.enabled,baseUrl,credentialsReference:GPS_PROVIDER_DEFAULTS[provider].credentialsReference
+  enabled:req.body.enabled,credentialsReference:GPS_PROVIDER_DEFAULTS[provider].credentialsReference
  }},{upsert:true,returnDocument:'after',runValidators:true});
  await audit('edit_gps_provider_settings',req.user.sub,{provider,enabled:setting.enabled},req);
- res.json({
-  provider:setting.provider,enabled:setting.enabled,baseUrl:setting.baseUrl,
-  credentialsReference:setting.credentialsReference,lastSyncStatus:setting.lastSyncStatus,
-  lastSyncError:setting.lastSyncError,lastSyncedAt:setting.lastSyncedAt
- });
+ res.json({provider:setting.provider,enabled:setting.enabled});
 });
 app.post('/api/settings/icons',auth,permission('GPS Track','edit'),upload.fields([{name:'running',maxCount:1},{name:'stopped',maxCount:1}]),async(req,res)=>{
  for(const key of ['running','stopped'])if(req.files[key]){
@@ -1699,20 +1889,22 @@ async function createLocationShare(vehicleNumber,userId){
 }
 app.post('/api/share',auth,permission('GPS Track','edit'),async(req,res)=>{
  const vehicleNumber=normalizeNumber(req.body.vehicleNumber);
- if(!await M.VehicleLiveStatus.exists({vehicleNumber,provider:'Wheelseye'}))return res.status(404).json({error:'Vehicle not found'});
+ if(!await M.VehicleLiveStatus.exists({vehicleNumber,provider:{$in:GPS_PROVIDERS}}))return res.status(404).json({error:'Vehicle not found'});
  res.status(201).json(await createLocationShare(vehicleNumber,req.user.sub));
 });
 app.post('/api/tracking/vehicles/:vehicleId/share',auth,permission('GPS Track','edit'),async(req,res)=>{
  if(!mongoose.Types.ObjectId.isValid(req.params.vehicleId))return res.status(400).json({error:'Invalid vehicle ID'});
- const vehicle=await M.Vehicle.findById(req.params.vehicleId).select('vehicleNumber status').lean();
+ const vehicle=await M.Vehicle.findById(req.params.vehicleId).select('vehicleNumber status gpsLink gpsProviders').lean();
  if(!vehicle||vehicle.status!=='Active')return res.status(404).json({error:'Registered vehicle not found'});
+ const provider=primaryGpsProvider(vehicle);
+ if(!provider)return res.status(404).json({error:'No GPS provider is configured for this vehicle'});
  const vehicleMatcher=vehicleNumberRegex(vehicle.vehicleNumber);
- const records=await M.VehicleLiveStatus.find({vehicleNumber:vehicleMatcher,provider:'Wheelseye'}).sort({gpsTime:-1,syncedAt:-1}).select('lat lng').lean();
+ const records=await M.VehicleLiveStatus.find({vehicleNumber:vehicleMatcher,provider}).sort({gpsTime:-1,syncedAt:-1}).select('lat lng').lean();
  if(!records.some(record=>reverseGeocoding.validCoordinates(record.lat,record.lng)))return res.status(404).json({error:'GPS coordinates are unavailable'});
  res.status(201).json(await createLocationShare(vehicle.vehicleNumber,req.user.sub));
 });
 app.post('/api/share/:token/revoke',auth,permission('GPS Track','edit'),async(req,res)=>{await M.ShareLink.findOneAndUpdate({token:req.params.token},{$set:{revoked:true}});res.json({ok:true})});
-app.get('/share/:token',async(req,res)=>{const l=await M.ShareLink.findOne({token:req.params.token,revoked:false,expiresAt:{$gt:new Date()}});if(!l)return res.status(404).send('This location link is invalid or expired');const live=await M.VehicleLiveStatus.findOne({vehicleNumber:l.vehicleNumber,provider:'Wheelseye'});const speed=live?.speed==null?'N/A':String(live.speed);const location=live?displayLocation(live):'No data';const map=live&&reverseGeocoding.validCoordinates(live.lat,live.lng)?`<a href="https://www.google.com/maps?q=${live.lat},${live.lng}" target="_blank" rel="noreferrer">Open map</a>`:'';res.type('html').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>${l.vehicleNumber} - Sikka Fleet</title></head><body style="margin:0;font-family:Arial;background:#eef2ff"><h2 style="padding:16px;margin:0">${l.vehicleNumber}</h2><div style="padding:16px"><b>Location:</b> ${location} ${map}<br><b>GPS time:</b> ${live?.gpsTime?.toLocaleString('en-IN')||'No data'}<br><b>Speed:</b> ${speed}<br><b>IGN:</b> ${live?.ignition==null?'N/A':String(live.ignition)}${live?.stale?'<br><b>GPS data:</b> Stale':''}</div></body></html>`)});
+app.get('/share/:token',async(req,res)=>{const l=await M.ShareLink.findOne({token:req.params.token,revoked:false,expiresAt:{$gt:new Date()}});if(!l)return res.status(404).send('This location link is invalid or expired');const live=await M.VehicleLiveStatus.findOne({vehicleNumber:l.vehicleNumber,provider:{$in:GPS_PROVIDERS}});const speed=live?.speed==null?'N/A':String(live.speed);const location=live?displayLocation(live):'No data';const map=live&&reverseGeocoding.validCoordinates(live.lat,live.lng)?`<a href="https://www.google.com/maps?q=${live.lat},${live.lng}" target="_blank" rel="noreferrer">Open map</a>`:'';res.type('html').send(`<!doctype html><html><head><meta name="viewport" content="width=device-width"><title>${l.vehicleNumber} - Sikka Fleet</title></head><body style="margin:0;font-family:Arial;background:#eef2ff"><h2 style="padding:16px;margin:0">${l.vehicleNumber}</h2><div style="padding:16px"><b>Location:</b> ${location} ${map}<br><b>GPS time:</b> ${live?.gpsTime?.toLocaleString('en-IN')||'No data'}<br><b>Speed:</b> ${speed}<br><b>IGN:</b> ${live?.ignition==null?'N/A':String(live.ignition)}${live?.stale?'<br><b>GPS data:</b> Stale':''}</div></body></html>`)});
 
 function escapeRegex(value){return value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
 app.post('/api/ai/chat',auth,permission('Sikka AI','view'),aiChatLimiter,
@@ -1915,20 +2107,29 @@ function startDailyJobs(){
 }
 
 app.post('/api/internal/gps-sync',async(req,res,next)=>{
- const configuredSecret=String(process.env.GPS_SYNC_SCHEDULER_SECRET||'');
+ const configuredSecret=getCronSecret();
  if(configuredSecret.length<32){
-  return res.status(503).json({error:'GPS scheduler authentication is not configured'});
+  return res.status(503).json({error:'CRON_SECRET must be configured to trigger GPS sync'});
  }
  const authorization=String(req.get('authorization')||'');
  const match=authorization.match(/^Bearer\s+(.+)$/i);
- if(!match||!isGpsSchedulerSecretValid(match[1],configuredSecret)){
+ const candidate=match?.[1]||req.get('x-cron-secret')||'';
+ if(!isGpsSchedulerSecretValid(candidate,configuredSecret)){
   return res.status(401).json({error:'Unauthorized'});
  }
  try{
-  const result=await executeExternalGpsSync();
-  return res.json({ok:true,...result});
+  const requestedSource=String(req.get('x-sync-source')||'').trim().toLowerCase();
+  const triggerSource=['github-actions','internal'].includes(requestedSource)
+   ?requestedSource:'internal';
+  const result=await runSync('AUTO',{triggerSource});
+  return res.status(result.started?200:409).json({
+   ok:true,...publicSyncResponse(result)
+  });
  }catch(error){
-  return next(error);
+  console.error('[gps-sync] internal request failed',{
+   message:error.message||'GPS synchronization did not complete'
+  });
+  return res.status(500).json({ok:false,error:'GPS synchronization did not complete'});
  }
 });
 
@@ -1962,60 +2163,6 @@ function scheduleGpsSyncWake(at){
  syncScheduler.wakeTimer.unref?.();
 }
 
-async function executeExternalGpsSync(){
- const now=new Date();
- let config=await M.GpsSyncConfiguration.findOneAndUpdate(
-  {key:GPS_SYNC_CONFIG_KEY},
-  {$setOnInsert:{enabled:true,intervalMinutes:30,schedulerStatus:'starting'}},
-  {upsert:true,returnDocument:'after'}
- ).lean();
- if(config.enabled===false){
-  await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-   schedulerStatus:'disabled',schedulerHeartbeatAt:null
-  }});
-  return {executed:false,schedulerStatus:'disabled',nextAutoSyncAt:null};
- }
- if(config.schedulerMode!=='external'&&isGpsSchedulerHealthy(now,config)){
-  return {
-   executed:false,schedulerMode:config.schedulerMode||'persistent',
-   reason:'A healthy persistent scheduler already owns automatic GPS synchronization'
-  };
- }
- const latestAutoSync=config.nextExecutionAt?null:await M.SyncLog.findOne({
-  type:'auto',finishedAt:{$exists:true}
- }).sort({finishedAt:-1}).lean();
- const scheduledAt=config.nextExecutionAt||getNextAutoSyncAt(now,latestAutoSync);
- await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-  intervalMinutes:30,nextExecutionAt:scheduledAt,
-  schedulerStatus:'running',schedulerMode:'external',schedulerHeartbeatAt:now
- }},{upsert:true});
- config={...config,nextExecutionAt:scheduledAt,schedulerStatus:'running',schedulerMode:'external',schedulerHeartbeatAt:now};
- const nextAt=getNextGpsExecutionAt(now,config,latestAutoSync);
- if(nextAt.getTime()>now.getTime()){
-  return {executed:false,schedulerMode:'external',nextAutoSyncAt:nextAt};
- }
- const retryTime=config.nextRetryAt?new Date(config.nextRetryAt).getTime():NaN;
- const scheduledTime=config.nextExecutionAt?new Date(config.nextExecutionAt).getTime():NaN;
- const isRetry=Number.isFinite(retryTime)&&retryTime<=now.getTime()&&
-  (!Number.isFinite(scheduledTime)||scheduledTime>now.getTime()&&retryTime<scheduledTime);
- const result=await runSync('auto',{retry:isRetry});
- if(!result.started){
-  const activeLock=await M.GpsSyncLock.findOne({
-   key:GPS_SYNC_LOCK_KEY,lockUntil:{$gt:new Date()}
-  }).lean();
-  if(activeLock?.type!=='auto'){
-   await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-    nextRetryAt:new Date(Date.now()+GPS_SYNC_RETRY_MS),retryAttempts:0,
-    schedulerStatus:'running',schedulerMode:'external',schedulerHeartbeatAt:new Date()
-   }});
-  }
- }
- return {
-  executed:result.started,schedulerMode:'external',
-  ...result
- };
-}
-
 async function executeDueGpsSync(){
  if(!syncScheduler?.enabled)return;
  try{
@@ -2045,7 +2192,7 @@ async function executeDueGpsSync(){
   const scheduledTime=config?.nextExecutionAt?new Date(config.nextExecutionAt).getTime():NaN;
   const isRetry=Number.isFinite(retryTime)&&retryTime<=now.getTime()&&
    (!Number.isFinite(scheduledTime)||scheduledTime>now.getTime()&&retryTime<scheduledTime);
-  const result=await runSync('auto',{retry:isRetry});
+  const result=await runSync('auto',{retry:isRetry,triggerSource:'internal-scheduler'});
   console.info('[GPS sync] Automatic cycle finished',{
    started:result.started,success:result.success,
    totalVehiclesSynced:result.totalVehiclesSynced,failedVehicleCount:result.failedVehicleCount,
@@ -2160,11 +2307,14 @@ async function startGpsSyncScheduler(){
 async function start(){
  const missing=[];
  if(!String(process.env.MONGO_URI||process.env.MONGODB_URI||'').trim())missing.push('MONGO_URI or MONGODB_URI');
- for(const name of ['JWT_SECRET','ADMIN_USERNAME','ADMIN_PASSWORD','CRONJOB_API_KEY']){
+ for(const name of ['JWT_SECRET','ADMIN_USERNAME','ADMIN_PASSWORD']){
   if(!String(process.env[name]||'').trim())missing.push(name);
  }
  if(missing.length){
   console.warn(`[startup] Missing environment variables: ${missing.join(', ')}`);
+ }
+ if(!getCronSecret()){
+  console.warn('[startup] CRON_SECRET is missing; protected external GPS sync triggers are disabled');
  }
  try{
   await ensureInitialized();

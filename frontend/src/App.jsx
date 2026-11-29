@@ -2,7 +2,7 @@ import React,{createContext,useCallback,useContext,useEffect,useRef,useState,Sus
 import {BrowserRouter,Routes,Route,Navigate,useNavigate,useLocation,useParams} from 'react-router-dom';
 import {motion,AnimatePresence} from 'framer-motion';
 import {createPortal} from 'react-dom';
-import {LayoutDashboard,Truck,Factory,MapPin,Users,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,Settings,MapPinned,ChevronRight,AlertTriangle,Navigation,Copy,LocateFixed,Maximize2,Minimize2,Timer,History} from 'lucide-react';
+import {LayoutDashboard,Truck,Factory,MapPin,Users,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,MapPinned,ChevronRight,AlertTriangle,Navigation,Copy,LocateFixed,Maximize2,Minimize2,Timer,History} from 'lucide-react';
 import axios from 'axios';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -13,7 +13,7 @@ import './permissions.css';
 import './chat.css';
 import './gps.css';
 import './error.css';
-import {getErrorMessage,getGpsSyncErrorDetails,isGpsSyncSuccessful,isRecordResponse,normalizeDashboardData} from './errorHandling.js';
+import {getErrorMessage,isGpsSyncSuccessful,isRecordResponse,normalizeDashboardData} from './errorHandling.js';
 
 const API_BASE_URL=String(import.meta.env.VITE_API_BASE_URL||'/api').trim().replace(/\/+$/,'');
 axios.defaults.baseURL=API_BASE_URL;axios.defaults.withCredentials=true;
@@ -136,6 +136,10 @@ const formatPlanDeparture=value=>{
  return `${values.day}-${values.month}-${values.year} ${values.hour}:${values.minute} ${String(values.dayPeriod||'').toUpperCase()}`;
 };
 const speedText=vehicle=>vehicle?.speed==null?'N/A':vehicle.speed;
+const ignitionText=value=>{
+ const status=getIgnitionStatus(value);
+ return status==='UNKNOWN'?'N/A':status;
+};
 const showToast=(text,type='success')=>window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
 const isAdminUser=user=>Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
 const PERMISSION_PAGES=[
@@ -325,56 +329,21 @@ function Dashboard(){
  const canManage=canEdit(user,'dashboard');
  const canSync=canManage||canEdit(user,'gpsTrack');
  const canTrack=canView(user,'gpsTrack');
- const isAdmin=isAdminUser(user);
- const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [schedulerStatus,setSchedulerStatus]=useState(null);const [schedulerStatusError,setSchedulerStatusError]=useState(false);const [schedulerActionLoading,setSchedulerActionLoading]=useState(false);const [countdown,setCountdown]=useState('--:--:--');const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
+ const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [countdown,setCountdown]=useState('--:--:--');const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
  const loadInFlight=useRef(false);const refreshQueued=useRef(false);const syncInFlight=useRef(false);const previousSyncAt=useRef(null);
  const transitLocationBatch=useLocationBatch(transitModal,data?.transit?.rows||[]);
  const loadSyncStatus=async()=>{
   try{
    const responseData=(await axios.get('/sync/status')).data;
-   const nextStatus=isRecordResponse(responseData)?responseData:null;
+   const nextStatus=isRecordResponse(responseData)
+    ?{...responseData,serverClockOffsetMs:getServerClockOffset(responseData.serverTime)}
+    :null;
    const previous=previousSyncAt.current;
    previousSyncAt.current=nextStatus?.lastSyncAt||null;
    setSyncStatus(nextStatus);
    if(previous&&nextStatus?.lastSyncAt&&new Date(nextStatus.lastSyncAt)>new Date(previous))void load(true);
-  }catch(error){setSyncStatus(null);showToast(getErrorMessage(error,'Failed to load GPS sync status'),'error')}
+  }catch{setSyncStatus(null)}
  };
-  const loadSchedulerStatus=async(notify=false)=>{
-   if(!isAdminUser(user)){
-    setSchedulerStatus(null);
-    setSchedulerStatusError(true);
-    return;
-   }
-   try{
-    const responseData=(await axios.get('/scheduler/status')).data;
-    if(!isRecordResponse(responseData))throw new Error('Invalid scheduler status response');
-    setSchedulerStatus(responseData);
-    setSchedulerStatusError(false);
-   }catch(error){
-    setSchedulerStatus(null);
-    setSchedulerStatusError(true);
-    if(notify)showToast(getErrorMessage(error,'Scheduler status unavailable'),'error');
-   }
-  };
-  const changeSchedulerEnabled=async()=>{
-   if(!schedulerStatus||schedulerActionLoading)return;
-   setSchedulerActionLoading(true);
-   try{
-    await axios.post(schedulerStatus.enabled?'/scheduler/disable':'/scheduler/enable');
-    await loadSchedulerStatus();
-   }catch(error){showToast(getErrorMessage(error,'Could not update scheduler'),'error')}
-   finally{setSchedulerActionLoading(false)}
-  };
-  const changeSchedulerInterval=async(event)=>{
-   const minutes=Number(event.target.value);
-   if(schedulerActionLoading)return;
-   setSchedulerActionLoading(true);
-   try{
-    await axios.patch('/scheduler/interval',{minutes});
-    await loadSchedulerStatus();
-   }catch(error){showToast(getErrorMessage(error,'Could not update scheduler interval'),'error')}
-   finally{setSchedulerActionLoading(false)}
-  };
  const load=async(silent=false)=>{
   if(loadInFlight.current){if(silent)refreshQueued.current=true;return}
   loadInFlight.current=true;
@@ -389,8 +358,8 @@ function Dashboard(){
    if(refreshQueued.current){refreshQueued.current=false;void load(true)}
   }
  };
- useEffect(()=>{load();loadSyncStatus();loadSchedulerStatus()},[]);
- useEffect(()=>{const refresh=()=>{load();loadSyncStatus();loadSchedulerStatus()};window.addEventListener('gps-sync-complete',refresh);return()=>window.removeEventListener('gps-sync-complete',refresh)},[]);
+ useEffect(()=>{load();loadSyncStatus()},[]);
+ useEffect(()=>{const refresh=()=>{load();loadSyncStatus()};window.addEventListener('gps-sync-complete',refresh);return()=>window.removeEventListener('gps-sync-complete',refresh)},[]);
  useEffect(()=>{
   const refresh=()=>{if(!document.hidden)load(true)};
   const interval=window.setInterval(refresh,15000);
@@ -404,12 +373,12 @@ function Dashboard(){
   return()=>{window.clearInterval(interval);document.removeEventListener('visibilitychange',refresh)};
  },[]);
  useEffect(()=>{
-  if(!schedulerStatus?.nextExecution){setCountdown('--:--:--');return}
-  const tick=()=>setCountdown(formatCountdown(schedulerStatus.nextExecution));
+  if(!syncStatus?.nextSyncAt){setCountdown('--:--:--');return}
+  const tick=()=>setCountdown(formatCountdown(syncStatus.nextSyncAt,syncStatus.serverClockOffsetMs));
   tick();
   const interval=setInterval(tick,1000);
   return()=>clearInterval(interval);
- },[schedulerStatus?.nextExecution]);
+ },[syncStatus?.nextSyncAt,syncStatus?.serverClockOffsetMs]);
  const sync=async()=>{
   if(syncInFlight.current)return;
   if(syncStatus?.isSyncing){
@@ -421,18 +390,17 @@ function Dashboard(){
   try{
    const response=await axios.post('/sync');
    const result=isRecordResponse(response.data)?response.data:{};
-   const details=getGpsSyncErrorDetails(result).slice(0,2).join('; ');
    const succeeded=isGpsSyncSuccessful(result);
    const message=succeeded
-    ?`GPS sync successful: ${Number(result.totalVehiclesSynced)||0} vehicle(s) synchronized.${gpsSyncSummaryText(result.result?.syncSummary)?` ${gpsSyncSummaryText(result.result.syncSummary)}.`:''}${Array.isArray(result.warnings)&&result.warnings.length?` ${result.warnings.join('; ')}`:''}`
-    :getErrorMessage(result,details||'GPS synchronization did not complete');
+    ?`GPS sync successful: ${Number(result.totalVehiclesSynced)||0} vehicle(s) synchronized.${gpsSyncSummaryText(result.syncSummary)?` ${gpsSyncSummaryText(result.syncSummary)}.`:''}`
+    :getErrorMessage(result,'GPS synchronization did not complete');
    showToast(message,succeeded?'success':'error');
   }catch(error){
    showToast(getErrorMessage(error,'GPS synchronization did not complete'),'error');
   }
   finally{
    window.dispatchEvent(new CustomEvent('gps-sync-complete'));
-   await Promise.all([load(true),loadSyncStatus(),loadSchedulerStatus()]);
+   await Promise.all([load(true),loadSyncStatus()]);
    syncInFlight.current=false;
   }
  };
@@ -479,51 +447,22 @@ function Dashboard(){
    <div className="dashboard-title"><p className="eyebrow">Fleet operations</p><h1>Dashboard</h1></div>
    <div className="dashboard-sync-grid">
     <article className="dashboard-info-card dashboard-next-sync">
-     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{schedulerStatus?.enabled?`Scheduler running - every ${schedulerStatus.intervalMinutes||30} min`:schedulerStatusError?'Scheduler status unavailable':schedulerStatus?'Scheduler paused':'Loading scheduler status…'}</p>{schedulerStatus?.nextExecution&&<p>Next: {fmtIst(schedulerStatus.nextExecution)} IST</p>}<p>Last sync: {schedulerStatus?.lastExecution?fmtIst(schedulerStatus.lastExecution):'No run recorded'} · {schedulerStatus?.lastStatus||'—'}</p>{isAdmin&&schedulerStatusError&&<button type="button" className="scheduler-retry" onClick={()=>loadSchedulerStatus(true)}>Retry</button>}</div>
+     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{syncStatus?.nextSyncAt?`Expected at ${fmtIst(syncStatus.nextSyncAt)} IST`:'No scheduled sync recorded'}</p></div>
      <Timer aria-hidden="true"/>
     </article>
     <article className="dashboard-info-card dashboard-sync-state">
-      <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?syncStatus.lastSyncStatus||'No sync recorded':'Status unavailable'}</strong><p>{schedulerStatus?.enabled?`Scheduler running - every ${schedulerStatus.intervalMinutes||30} min`:schedulerStatusError?'Scheduler status unavailable':schedulerStatus?'Scheduler paused':'Loading scheduler status…'}</p>{syncStatus?.lastError&&<small role="alert">{syncStatus.lastError}</small>}</div>
+     <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?.lastSyncStatus||'No sync recorded'}</strong><p>Last result from saved sync records</p></div>
      <Navigation aria-hidden="true"/>
     </article>
     {canSync&&<AnimatedButton variant="blue" className="dashboard-manual-sync" loading={isSyncing} disabled={isSyncing} onClick={sync} aria-label="GPS Sync">
      {!isSyncing&&<RefreshCw size={22} aria-hidden="true"/>}<span>{isSyncing?'Syncing...':'GPS Sync'}</span>
     </AnimatedButton>}
     <article className="dashboard-info-card dashboard-last-sync">
-     <div><h2>Last Sync</h2><p>{syncStatus?fmtIst(syncStatus.lastSyncAt):'Status unavailable'}</p><p>{!syncStatus?'Status unavailable':syncStatus.lastSyncType?`${syncStatus.lastSyncType} - ${syncStatus.lastSyncStatus||'Unknown'}`:'No sync recorded'}</p>{syncStatus?.lastError&&<small role="alert">{syncStatus.lastError}</small>}{gpsSyncSummaryFields(syncStatus?.lastSyncSummary).length>0&&<dl className="dashboard-sync-summary" aria-label="Last GPS synchronization results">{gpsSyncSummaryFields(syncStatus.lastSyncSummary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}</div>
+     <div><h2>Last Sync</h2><p>{syncStatus?.lastSyncAt?fmtIst(syncStatus.lastSyncAt):'No sync recorded'}</p><p>{syncStatus?.lastSyncStatus||'No result recorded'}</p>{gpsSyncSummaryFields(syncStatus?.syncSummary).length>0&&<dl className="dashboard-sync-summary" aria-label="Last GPS synchronization results">{gpsSyncSummaryFields(syncStatus.syncSummary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}</div>
      <History aria-hidden="true"/>
     </article>
    </div>
   </div>
-  {isAdmin&&<section className="scheduler-panel" aria-label="Scheduler controls">
-   <div className="scheduler-panel-head">
-    <div><p className="eyebrow">Cron-job.org</p><h2>Scheduler</h2></div>
-    <div className="scheduler-panel-controls">
-     <label>Interval
-      <select value={schedulerStatus?.intervalMinutes||30} onChange={changeSchedulerInterval} disabled={schedulerActionLoading||!schedulerStatus}>
-       {[5,10,15,30,60].map(minutes=><option key={minutes} value={minutes}>{minutes} min</option>)}
-      </select>
-     </label>
-     <button type="button" className={`scheduler-toggle ${schedulerStatus?.enabled?'is-enabled':''}`} onClick={changeSchedulerEnabled} disabled={schedulerActionLoading||!schedulerStatus}>
-      {schedulerActionLoading?'Saving…':schedulerStatus?.enabled?'Disable':'Enable'}
-     </button>
-    </div>
-   </div>
-   {schedulerStatusError?<p className="scheduler-panel-error">Scheduler status unavailable. <button type="button" onClick={()=>loadSchedulerStatus(true)}>Retry</button></p>:
-    <div className="scheduler-history-wrap">
-     <table className="scheduler-history">
-      <thead><tr><th>Time</th><th>Status</th><th>HTTP code</th><th>Duration</th></tr></thead>
-      <tbody>{(schedulerStatus?.recentHistory||[]).length?
-       schedulerStatus.recentHistory.map((run,index)=><tr key={`${run.time||'run'}-${index}`}>
-        <td>{run.time?fmtIst(run.time):'—'}</td>
-        <td><span className={`scheduler-run-status ${run.status==='OK'?'is-ok':'is-failed'}`}>{run.status}</span></td>
-        <td>{run.httpStatus??'—'}</td>
-        <td>{Number.isFinite(run.durationMs)?`${(run.durationMs/1000).toFixed(2)} s`:'—'}</td>
-       </tr>):<tr><td colSpan="4">No runs recorded</td></tr>}
-      </tbody>
-     </table>
-    </div>}
-  </section>}
   <div className="widget-grid dashboard-stats">
    {!data.plantsAvailable&&<div className="dashboard-widget-unavailable" role="status">Plant widget data is temporarily unavailable.</div>}
    {data.plantsAvailable&&data.plants.map((p,i)=>{
@@ -536,7 +475,7 @@ function Dashboard(){
     </motion.button>;
    })}
    <motion.button className="plant-widget transit dashboard-stat-card" onClick={()=>setTransitModal(true)} initial={{opacity:0,y:15}} animate={{opacity:1,y:0}}>
-    <span className="dashboard-stat-main"><span className="widget-icon"><MapPinned size={30}/></span><span className="dashboard-stat-copy"><small>Outside</small>{data.transitAvailable?<Count value={data.transit.count}/>:<strong className="dashboard-widget-fallback">Unavailable</strong>}<em>active vehicles</em></span></span>
+    <span className="dashboard-stat-main"><span className="widget-icon"><MapPinned size={30}/></span><span className="dashboard-stat-copy"><small>Outside</small>{data.transitAvailable?<Count value={data.transit.count}/>:<strong className="dashboard-widget-fallback">Unavailable</strong>}<em>registered vehicles</em></span></span>
     {data.transitAvailable?<IgnitionFooter counts={getIgnitionCounts(data.transit.rows)}/>:<span className="dashboard-widget-fallback">Widget data unavailable</span>}
    </motion.button>
   </div>
@@ -544,14 +483,14 @@ function Dashboard(){
  <Modal open={!!plantModal} onClose={()=>setPlantModal(null)} title={`${plantModal?.plant||''} - Vehicles`} size="lg"><PlantPopup plant={plantModal} canPlan={canManage} canTrack={canTrack} onTrack={trackNow} plansVersion={plansVersion} onPlan={openPlan} onViewPlan={setPlanDetails}/></Modal>
  <Modal open={transitModal} onClose={()=>setTransitModal(false)} title="Outside Vehicles" size="lg"><Table headers={['Vehicle Number','Last Out Plant Name','Current Location','Speed','IGN','GPS time','GPS data',...(canTrack?['']:[])]} rows={data.transit.rows.map(r=>{
   const resolved=transitLocationBatch.items[r.vehicleId];
-  return [r.vehicleNumber,r.leftPlant,<LocationText
+  return [r.vehicleNumber,r.leftPlant,r.noGpsData?'No GPS data':<LocationText
    location={resolved?.location||r.location}
    current={resolved?.addressIsCurrent??r.addressIsCurrent}
    lat={resolved?.lat??r.latitude} lng={resolved?.lng??r.longitude}
    map={resolved?.map} vehicleId={r.vehicleId}
    loading={transitLocationBatch.isLoading(r)}
-  />,speedText(r),getIgnitionStatus(r.ignitionStatus??r.ignition),fmt(r.lastGpsUpdatedAt),r.stale?'Stale':'Live',
-  ...(canTrack?[<AnimatedButton key={r.vehicleId} variant="blue" onClick={()=>trackNow(r.vehicleId)}>Track Now</AnimatedButton>]:[])];
+  />,speedText(r),ignitionText(r.ignitionStatus??r.ignition),fmt(r.lastGpsUpdatedAt),r.noGpsData?'No GPS data':r.stale?'Stale':'Live',
+  ...(canTrack?[<AnimatedButton key={r.vehicleId} variant="blue" disabled={r.noGpsData} onClick={()=>trackNow(r.vehicleId)}>Track Now</AnimatedButton>]:[])];
  })}/></Modal>
  <Modal open={!!planDetails} onClose={()=>setPlanDetails(null)} title="Latest Plan Details" size="sm"><dl className="plan-details"><dt>Plan Type</dt><dd>{planDetails?.planType||'-'}</dd><dt>Expected Departure</dt><dd>{formatPlanDeparture(planDetails?.expectedDeparture)}</dd><dt>Created By</dt><dd>{planDetails?.createdByDisplayName||'Unavailable'}</dd><dt>Remarks</dt><dd className="plan-details-remarks">{planDetails?.remarks||'-'}</dd></dl><div className="modal-actions"><AnimatedButton variant="green" onClick={()=>setPlanDetails(null)}>Close</AnimatedButton></div></Modal>
  <Modal open={!!planModal} onClose={()=>setPlanModal(null)} title={`${planModal?.planId?'Edit':'Plan'} - ${planModal?.vehicleNumber||''}`} disableClose={planSaving}><div className="form-grid"><label>Plan Type<select value={plan.planType} onChange={e=>setPlan({...plan,planType:e.target.value})}>{['Loading','Unloading','Maintenance','Waiting','Other'].map(v=><option key={v}>{v}</option>)}</select></label><label>Expected Departure (Asia/Kolkata)<input type="datetime-local" value={plan.expectedDeparture} onChange={e=>setPlan({...plan,expectedDeparture:e.target.value})}/></label><label className="span-2">Remarks<textarea value={plan.remarks} onChange={e=>setPlan({...plan,remarks:e.target.value})}/></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setPlanModal(null)} disabled={planSaving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={planSaving} onClick={savePlan}>{planModal?.planId?'Update Plan':'Save Plan'}</AnimatedButton></div></Modal>
@@ -580,13 +519,14 @@ function PlantPopup({plant,onPlan,canPlan,canTrack,onTrack,plansVersion,onViewPl
  return <>
   <div className="search-box"><Search/><input placeholder="Search vehicle" value={search} onChange={event=>setSearch(event.target.value.toUpperCase())}/></div>
   <Table
-   headers={['Vehicle Number','Entry Time','Stay Hours','GPS time','Current Location','Latest Plan',...(canTrack?['']:[]),...(canPlan?['']:[])]}
+   headers={['Vehicle Number','Entry Time','Stay Hours','GPS time','GPS data','Current Location','Latest Plan',...(canTrack?['']:[]),...(canPlan?['']:[])]}
    rows={rows.map(row=>{
     const planKey=`${plant._id}:${row.vehicleNumber||''}`;
     const resolved=locationBatch.items[row.vehicleId];
     return [
-     row.vehicleNumber||'N/A',fmt(row.entryTime),`${row.stayHours||0} h ${row.stayMinutes||0} m`,fmt(row.gpsTime),
-     <LocationText
+     row.vehicleNumber||'N/A',fmt(row.entryTime),row.stayHours==null?'N/A':`${row.stayHours} h ${row.stayMinutes} m`,fmt(row.gpsTime),
+     row.noGpsData?'No GPS data':row.stale?'Stale':'Live',
+     row.noGpsData?'No GPS data':<LocationText
       location={resolved?.location||row.location}
       current={resolved?.addressIsCurrent??row.addressIsCurrent}
       lat={resolved?.lat??row.lat} lng={resolved?.lng??row.lng}
@@ -595,7 +535,7 @@ function PlantPopup({plant,onPlan,canPlan,canTrack,onTrack,plansVersion,onViewPl
      />,
      <PlanName vehicle={row.vehicleNumber||''} plantId={plant._id} planKey={planKey}
       refreshKey={plansVersion} onViewPlan={onViewPlan} onLoaded={reportPlan}/>,
-     ...(canTrack?[<AnimatedButton key={`track-${row.vehicleNumber}`} variant="blue" onClick={()=>onTrack(row.vehicleId)}>Track Now</AnimatedButton>]:[]),
+     ...(canTrack?[     <AnimatedButton key={`track-${row.vehicleNumber}`} variant="blue" disabled={row.noGpsData} onClick={()=>onTrack(row.vehicleId)}>Track Now</AnimatedButton>]:[]),
      ...(canPlan?[<div className="row-actions"><AnimatedButton variant="orange" onClick={()=>onPlan(row)}>
       Plan</AnimatedButton>{latestPlans[planKey]&&<AnimatedButton variant="blue" onClick={()=>onPlan(row,latestPlans[planKey])}>Edit</AnimatedButton>}</div>]:[])
     ];
@@ -722,7 +662,7 @@ function Vehicles(){
  const [data,setData]=useState({items:[],total:0,page:1,pages:1});const [search,setSearch]=useState('');const [status,setStatus]=useState('');const [fleet,setFleet]=useState('');const [provider,setProvider]=useState('');const [modal,setModal]=useState(false);const [edit,setEdit]=useState(null);const [deleteTarget,setDeleteTarget]=useState(null);const [deleting,setDeleting]=useState(false);const [unreg,setUnreg]=useState([]);const [form,setForm]=useState({vehicleNumber:'',fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});const [saving,setSaving]=useState(false);const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
  const load=async()=>{setPageLoading(true);try{const r=await axios.get('/vehicles',{params:{search,status,fleetType:fleet,provider,page:data.page,limit:20}});setData(r.data);const u=await axios.get('/unregistered');setUnreg(u.data);setPageError(null)}catch(e){setPageError(e);showToast('Failed to load vehicles','error')}finally{setPageLoading(false)}};
  useEffect(()=>{load()},[status,fleet,provider,data.page]);useEffect(()=>{const t=setTimeout(()=>load(),300);return()=>clearTimeout(t)},[search]);
- const open=(v=null)=>{setEdit(v);setForm(v?{vehicleNumber:v.vehicleNumber,fleetType:v.fleetType,gpsLink:v.gpsProviderDisplay==='Wheelseye'?'Wheelseye':'',status:v.status}:{vehicleNumber:'',fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});setModal(true)};
+ const open=(v=null)=>{setEdit(v);setForm(v?{vehicleNumber:v.vehicleNumber,fleetType:v.fleetType,gpsLink:v.gpsProviderDisplay==='No GPS provider'?'':v.gpsProviderDisplay,status:v.status}:{vehicleNumber:'',fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});setModal(true)};
  const save=async()=>{setSaving(true);try{const payload={...form};if(edit&&!payload.gpsLink)delete payload.gpsLink;if(edit)await axios.put('/vehicles/'+edit._id,payload);else await axios.post('/vehicles',payload);showToast(edit?'Vehicle updated':'Vehicle added');setModal(false);load()}catch(e){showToast(e.response?.data?.error||'Save failed','error')}finally{setSaving(false)}};
  const syncVehicle=async vehicle=>{try{const result=await axios.post('/vehicles/'+vehicle._id+'/sync'); showToast(result.data.success?`GPS sync successful for ${vehicle.vehicleNumber}`:`GPS sync failed for ${vehicle.vehicleNumber}`,result.data.success?'success':'error');await load()}catch(error){showToast(error.response?.data?.error||'Vehicle GPS sync failed','error')}};
  const remove=v=>setDeleteTarget(v);
@@ -730,11 +670,11 @@ function Vehicles(){
  if(pageLoading)return <Skeleton/>;
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
  return <><div className="page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Registry</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add New Vehicle</AnimatedButton>}</div>
- {canManage&&!!unreg.length&&<div className="unregistered"><b>Unregistered WheelsEye vehicle(s)</b>{unreg.slice(0,5).map(v=><button key={v.vehicleNumber} onClick={()=>{setEdit(null);setForm({vehicleNumber:v.vehicleNumber,fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});setModal(true)}}>{v.vehicleNumber} <Plus size={14}/></button>)}</div>}
- <div className="filters"><div className="search-box"><Search/><input placeholder="Search vehicle" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={fleet} onChange={e=>setFleet(e.target.value)}><option value="">Fleet Type</option><option>Own Fleet</option><option>Contract Fleet</option></select><select value={provider} onChange={e=>setProvider(e.target.value)}><option value="">GPS Provider</option><option value="Wheelseye">WheelsEye</option></select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">Status</option><option>Active</option><option>Inactive</option></select></div>
- <Table headers={['Vehicle Number','Fleet Type','GPS Link','Driver','Mobile','Plant','Status','Last GPS time',...(canManage?['']:[])]} rows={data.items.map(v=>[v.vehicleNumber,v.fleetType,v.gpsProviderDisplay||'No GPS provider',v.driver||'-',v.mobile||'-',v.plant||'-',<span className={`badge ${v.status.toLowerCase()}`}>{v.status}</span>,fmt(v.lastGps),...(canManage?[<div className="row-actions"><AnimatedButton variant="orange" onClick={()=>syncVehicle(v)} disabled={v.gpsProviderDisplay!=='Wheelseye'}>Sync GPS</AnimatedButton><AnimatedButton variant="blue" onClick={()=>open(v)}><Edit3 size={16}/></AnimatedButton><AnimatedButton variant="red" onClick={()=>remove(v)}><Trash2 size={16}/></AnimatedButton></div>]:[])])}/>
+ {canManage&&!!unreg.length&&<div className="unregistered"><b>Unregistered GPS vehicle(s)</b>{unreg.slice(0,5).map(v=><button key={`${v.provider}-${v.vehicleNumber}`} onClick={()=>{setEdit(null);setForm({vehicleNumber:v.vehicleNumber,fleetType:'Own Fleet',gpsLink:v.provider,status:'Active'});setModal(true)}}>{v.vehicleNumber} ({v.provider}) <Plus size={14}/></button>)}</div>}
+ <div className="filters"><div className="search-box"><Search/><input placeholder="Search vehicle" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={fleet} onChange={e=>setFleet(e.target.value)}><option value="">Fleet Type</option><option>Own Fleet</option><option>Contract Fleet</option></select><select value={provider} onChange={e=>setProvider(e.target.value)}><option value="">GPS Provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">Status</option><option>Active</option><option>Inactive</option></select></div>
+ <Table headers={['Vehicle Number','Fleet Type','GPS Link','Driver','Mobile','Plant','Status','Last GPS time',...(canManage?['']:[])]} rows={data.items.map(v=>[v.vehicleNumber,v.fleetType,v.gpsProviderDisplay||'No GPS provider',v.driver||'-',v.mobile||'-',v.plant||'-',<span className={`badge ${v.status.toLowerCase()}`}>{v.status}</span>,fmt(v.lastGps),...(canManage?[<div className="row-actions"><AnimatedButton variant="orange" onClick={()=>syncVehicle(v)} disabled={v.gpsProviderDisplay==='No GPS provider'}>Sync GPS</AnimatedButton><AnimatedButton variant="blue" onClick={()=>open(v)}><Edit3 size={16}/></AnimatedButton><AnimatedButton variant="red" onClick={()=>remove(v)}><Trash2 size={16}/></AnimatedButton></div>]:[])])}/>
  <div className="pagination"><AnimatedButton variant="ghost" disabled={data.page<=1} onClick={()=>setData({...data,page:data.page-1})}>Previous</AnimatedButton><span>Page {data.page} of {data.pages||1}</span><AnimatedButton variant="ghost" disabled={data.page>=data.pages} onClick={()=>setData({...data,page:data.page+1})}>Next</AnimatedButton></div>
- <Modal open={modal} onClose={()=>setModal(false)} title={edit?'Edit Vehicle':'Add New Vehicle'} disableClose={saving}><div className="form-grid"><label>Vehicle Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:e.target.value.toUpperCase()})}/></label><label>Fleet Type<select value={form.fleetType} onChange={e=>setForm({...form,fleetType:e.target.value})}><option>Own Fleet</option><option>Contract Fleet</option></select></label><label>GPS Provider<select value={form.gpsLink} onChange={e=>setForm({...form,gpsLink:e.target.value})}><option value="" disabled>No GPS provider</option><option value="Wheelseye">WheelsEye</option></select></label><label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}><option>Active</option><option>Inactive</option></select></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div></Modal>
+ <Modal open={modal} onClose={()=>setModal(false)} title={edit?'Edit Vehicle':'Add New Vehicle'} disableClose={saving}><div className="form-grid"><label>Vehicle Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:e.target.value.toUpperCase()})}/></label><label>Fleet Type<select value={form.fleetType} onChange={e=>setForm({...form,fleetType:e.target.value})}><option>Own Fleet</option><option>Contract Fleet</option></select></label><label>GPS Provider<select value={form.gpsLink} onChange={e=>setForm({...form,gpsLink:e.target.value})}><option value="" disabled>No GPS provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select></label><label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}><option>Active</option><option>Inactive</option></select></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div></Modal>
  <Modal open={Boolean(deleteTarget)} onClose={()=>{if(!deleting)setDeleteTarget(null)}} title="Delete Vehicle" disableClose={deleting}><p>Delete vehicle <b>{deleteTarget?.vehicleNumber}</b>? This action cannot be undone.</p><div className="modal-actions"><AnimatedButton variant="red" loading={deleting} onClick={confirmRemove}>Delete Vehicle</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>setDeleteTarget(null)} disabled={deleting}>Cancel</AnimatedButton></div></Modal></>
 }
 
@@ -866,9 +806,9 @@ function vehiclePopup(vehicle,showProvider=true){
  title.textContent=vehicle.vehicleNumber||'Vehicle';
  content.appendChild(title);
  if(showProvider)addLine('Provider',vehicle.provider||'N/A');
- addLine('Status',vehicle.runningStatus||(+vehicle.speed>0?'Moving':'Stopped'));
+ addLine('Status',vehicle.runningStatus&&vehicle.runningStatus!=='Unknown'?vehicle.runningStatus:'N/A');
  addLine('Speed',speedText(vehicle));
- addLine('Ignition',vehicle.ignition==null?'N/A':String(vehicle.ignition));
+ addLine('Ignition',ignitionText(vehicle.ignitionStatus??vehicle.ignition));
  if(vehicle.stale)addLine('GPS data','Stale');
  addLine('Location',vehicle.location||(validGpsPoint(vehicle)?formatCoordinates(vehicle.lat,vehicle.lng):'Location unavailable'));
  if(vehicle.location&&!vehicle.addressIsCurrent)addLine('Address status','Last verified address; may be outdated');
@@ -885,10 +825,12 @@ function vehiclePopup(vehicle,showProvider=true){
  return content;
 }
 function vehicleMapIcon(vehicle,settings={}){
- const moving=vehicle.runningStatus==='Moving'||(!vehicle.runningStatus&&Number(vehicle.speed)>0);
- const iconUrl=moving?settings.runningIcon:settings.stoppedIcon;
+ const runningStatus=vehicle.runningStatus;
+ const moving=runningStatus==='Moving';
+ const stopped=runningStatus==='Stopped';
+ const iconUrl=moving?settings.runningIcon:stopped?settings.stoppedIcon:null;
  return iconUrl?L.icon({iconUrl,iconSize:[38,38],iconAnchor:[19,19],popupAnchor:[0,-18]}):
-  L.divIcon({className:'vehicle-marker-icon',html:`<span class="vehicle-marker ${moving?'moving':'stopped'}"></span>`,iconSize:[30,30],iconAnchor:[15,15]});
+  L.divIcon({className:'vehicle-marker-icon',html:`<span class="vehicle-marker ${moving?'moving':stopped?'stopped':'unknown'}"></span>`,iconSize:[30,30],iconAnchor:[15,15]});
 }
 const LIVE_TRACKING_DEFAULT_CENTER=[28.5,78.4];
 const LIVE_TRACKING_DEFAULT_ZOOM=7;
@@ -984,7 +926,7 @@ function Gps(){
  const {user}=useAuth();
  const canManage=canEdit(user,'gpsTrack');
  const canTrack=canView(user,'gpsTrack');
- const [tab,setTab]=useState('tracking'); const [data,setData]=useState({live:[],registeredVehicles:[],providers:[],syncStatus:{}});const [selected,setSelected]=useState(null);const [search,setSearch]=useState('');const [running,setRunning]=useState('');const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
+ const [tab,setTab]=useState('tracking'); const [data,setData]=useState({live:[],registeredVehicles:[],summary:{},syncStatus:{}});const [selected,setSelected]=useState(null);const [search,setSearch]=useState('');const [running,setRunning]=useState('');const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
  const gpsLocationBatch=useLocationBatch(tab==='tracking',data.live);
  const [settings,setSettings]=useState({});const [providerSettings,setProviderSettings]=useState([]);const [runningFile,setRunningFile]=useState(null);const [stoppedFile,setStoppedFile]=useState(null);const [saving,setSaving]=useState(false);const [shareUrl,setShareUrl]=useState('');
  const [syncing,setSyncing]=useState(false);const [syncCountdown,setSyncCountdown]=useState('--:--:--');
@@ -997,15 +939,15 @@ function Gps(){
   return()=>{clearInterval(interval);window.removeEventListener('gps-sync-complete',syncComplete)};
  },[]);
  useEffect(()=>{
-  const target=data.syncStatus?.nextAutoSyncAt;
-  if(!target){setSyncCountdown('Inactive');return}
+  const target=data.syncStatus?.nextSyncAt;
+  if(!target){setSyncCountdown('--:--:--');return}
   const tick=()=>{
    setSyncCountdown(formatCountdown(target,data.serverClockOffsetMs));
   };
   tick();
   const interval=setInterval(tick,1000);
   return()=>clearInterval(interval);
- },[data.syncStatus?.nextAutoSyncAt,data.syncStatus?.schedulerStatus,data.serverClockOffsetMs]);
+ },[data.syncStatus?.nextSyncAt,data.serverClockOffsetMs]);
  const manualSync=async()=>{
   if(syncing||data.syncStatus?.isSyncing){
    showToast('A GPS synchronization is already running. Please wait for it to finish.','error');
@@ -1015,11 +957,10 @@ function Gps(){
   try{
    const response=await axios.post('/sync');
    const result=isRecordResponse(response.data)?response.data:{};
-   const details=getGpsSyncErrorDetails(result).slice(0,2).join('; ');
    const succeeded=isGpsSyncSuccessful(result);
    const message=succeeded
-    ?`GPS sync successful: ${Number(result.totalVehiclesSynced)||0} vehicle(s) synchronized.${gpsSyncSummaryText(result.result?.syncSummary)?` ${gpsSyncSummaryText(result.result.syncSummary)}.`:''}${Array.isArray(result.warnings)&&result.warnings.length?` ${result.warnings.join('; ')}`:''}`
-    :getErrorMessage(result,details||'GPS synchronization did not complete');
+    ?`GPS sync successful: ${Number(result.totalVehiclesSynced)||0} vehicle(s) synchronized.${gpsSyncSummaryText(result.syncSummary)?` ${gpsSyncSummaryText(result.syncSummary)}.`:''}`
+    :getErrorMessage(result,'GPS synchronization did not complete');
    showToast(message,succeeded?'success':'error');
   }catch(error){
    showToast(getErrorMessage(error,'GPS synchronization did not complete'),'error');
@@ -1032,40 +973,32 @@ function Gps(){
  const share=async(v)=>{try{const r=await axios.post('/share',{vehicleNumber:v.vehicleNumber});setShareUrl(location.origin+r.data.url);showToast('Share link created')}catch(e){showToast(e.response?.data?.error||'Share failed','error')}};
  const copyShareLink=async()=>{try{await navigator.clipboard.writeText(shareUrl);showToast('Share link copied')}catch{showToast('Copy is unavailable; select and copy the link','error')}};
  const saveIcons=async()=>{setSaving(true);const fd=new FormData();if(runningFile)fd.append('running',runningFile);if(stoppedFile)fd.append('stopped',stoppedFile);try{await axios.post('/settings/icons',fd);showToast('Icons saved');load()}catch(e){showToast(e.response?.data?.error||'Icon upload failed','error')}finally{setSaving(false)}};
- const saveProviderSettings=async setting=>{setSaving(true);try{const response=await axios.put('/gps/settings/'+setting.provider,{enabled:setting.enabled,baseUrl:setting.baseUrl});setProviderSettings(items=>items.map(item=>item.provider===setting.provider?response.data:item));showToast(`${setting.provider} settings saved`)}catch(error){showToast(error.response?.data?.error||`${setting.provider} settings could not be saved`,'error')}finally{setSaving(false)}};
- const live=data.live.filter(v=>(!search||v.vehicleNumber.includes(search))&&(!running||(running==='running'?(v.ignition==='ON'||(+v.speed>0)):(v.ignition==='OFF'||(+v.speed===0)))));
- const providerWidget=n=>{
-  const p=data.providers.find(x=>x.provider===n)||{status:'Disconnected',vehicleCount:0};
-  const status=typeof p.status==='string'?p.status:'Disconnected';
-  const providerRecords=data.live.filter(v=>v.provider==='Wheelseye');
-  const count=providerRecords.filter(v=>!v.stale&&!v.noGpsData).length;
-  const staleCount=providerRecords.filter(v=>v.stale).length;
-  return <div className={`provider-widget ${status.toLowerCase()}`}><b>{n}</b><span className="badge">{status==='Error'?'Failed':status}</span><div><small>Registered</small><strong>{p.vehicleCount||0}</strong></div><div><small>Reporting</small><strong>{count}</strong></div><div><small>GPS not available</small><strong>{p.vehiclesNotResponding||0}</strong></div><div><small>Actual errors</small><strong>{p.syncErrors||0}</strong></div><div><small>Inactive skipped</small><strong>{p.inactiveVehiclesSkipped||0}</strong></div><div><small>Unregistered ignored</small><strong>{p.unregisteredRecordsIgnored||0}</strong></div><div><small>Stale data</small><strong>{staleCount}</strong></div><div><small>Last successful sync (IST)</small><strong>{fmtIst(p.lastSuccessTime)}</strong></div>{status==='Error'&&<em>{p.lastErrorMessage||'Provider request failed'} ({p.lastErrorCode||'N/A'})</em>}</div>
- };
+ const saveProviderSettings=async setting=>{setSaving(true);try{const response=await axios.put('/gps/settings/'+setting.provider,{enabled:setting.enabled});setProviderSettings(items=>items.map(item=>item.provider===setting.provider?response.data:item));showToast(`${setting.provider} settings saved`)}catch(error){showToast(error.response?.data?.error||`${setting.provider} settings could not be saved`,'error')}finally{setSaving(false)}};
+ const live=data.live.filter(v=>(!search||v.vehicleNumber.includes(search))&&(!running||(running==='running'?v.runningStatus==='Moving':v.runningStatus==='Stopped')));
  const syncStatus=data.syncStatus||{};
  if(pageLoading)return <Skeleton/>;
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
  return <><div className="page-head"><div><p className="eyebrow">Live operations</p><h1>GPS Track</h1></div><div className="sync-controls">{canManage&&<AnimatedButton variant="green" loading={syncing} disabled={syncing||syncStatus.isSyncing} onClick={manualSync}><RefreshCw size={17}/> Manual Sync</AnimatedButton>}<AnimatedButton variant="ghost" onClick={load}><RefreshCw size={17}/> Refresh</AnimatedButton></div></div><div className="tabs"><AnimatedButton variant={tab==='tracking'?'blue':'ghost'} onClick={()=>setTab('tracking')}>Tracking</AnimatedButton><AnimatedButton variant={tab==='history'?'blue':'ghost'} onClick={()=>setTab('history')}>History</AnimatedButton>{canManage&&<AnimatedButton variant={tab==='setting'?'blue':'ghost'} onClick={()=>setTab('setting')}>Setting</AnimatedButton>}</div>
  {tab==='tracking'?<>
  <div className="gps-sync-status">
-  <div><small>Auto Sync</small><b className={syncStatus.autoSyncActive?'sync-active':'sync-inactive'}>{syncStatus.autoSyncActive?'Active':'Inactive'}</b></div>
-  <div><small>Next Automatic Sync</small><b>{syncCountdown}</b></div>
+  <div><small>Next Sync</small><b>{syncCountdown}</b></div>
+  <div><small>Last Sync Result</small><b>{syncStatus.lastSyncStatus||'No sync recorded'}</b></div>
   <div><small>Last Successful Sync (IST)</small><b>{fmtIst(syncStatus.lastSuccessfulSyncAt)}</b></div>
   <div><small>Last Manual Sync (IST)</small><b>{fmtIst(syncStatus.lastManualSyncAt)}</b></div>
   <div><small>Total Vehicles Synced</small><b>{syncStatus.totalVehiclesSynced||0}</b></div>
-  <div><small>Actual sync errors</small><b>{syncStatus.failedVehicleCount||0}</b></div>
+  <div><small>Sync errors</small><b>{syncStatus.failedVehicleCount||0}</b></div>
   <div><small>GPS Data Last Updated (IST)</small><b>{fmtIst(syncStatus.gpsDataLastUpdated)}</b></div>
  </div>
- <div className="gps-stats">{[['Registered',data.registeredCount||0],['WheelsEye received',data.providers.find(p=>p.provider==='Wheelseye')?.vehiclesReceived||0],['Moving',data.summary?.moving||0],['Stopped',data.summary?.stopped||0],['IGN ON',data.summary?.ignitionOn||0],['IGN OFF',data.summary?.ignitionOff||0],['GPS Not Available',data.summary?.notResponding||0],['Provider API Errors',data.summary?.apiErrors||0]].map(([label,value])=><div className="gps-stat" key={label}><small>{label}</small><b>{value}</b></div>)}</div>
- <div className="provider-grid">{providerWidget('Wheelseye')}</div>
- {(syncStatus.lastCycleErrors?.length>0||syncStatus.lastCycleGeofenceError)&&<div className="gps-sync-errors"><b>Last synchronization issues</b>{syncStatus.lastCycleGeofenceError&&<p>Plant status update: {syncStatus.lastCycleGeofenceError}</p>}{syncStatus.lastCycleErrors?.length>0&&<ul>{syncStatus.lastCycleErrors.map((error,index)=><li key={`${error.provider}-${error.vehicleNumber||index}-${index}`}>{error.provider}{error.vehicleNumber?` / ${error.vehicleNumber}`:''}: {error.message||'Synchronization failed'}{error.code?` (code ${error.code})`:''}</li>)}</ul>}</div>}
+ <div className="gps-stats">{[['Registered',data.registeredCount||0],['Moving',data.summary?.moving||0],['Stopped',data.summary?.stopped||0],['IGN ON',data.summary?.ignitionOn||0],['IGN OFF',data.summary?.ignitionOff||0],['No GPS data',data.summary?.notResponding||0]].map(([label,value])=><div className="gps-stat" key={label}><small>{label}</small><b>{value}</b></div>)}</div>
  <div className="gps-layout"><div className="gps-map"><OpenStreetMap vehicles={live} selectedVehicleNumber={selected?.vehicleNumber} onSelect={setSelected} settings={settings}/></div>
  <div className="gps-list">
   <div className="filters"><div className="search-box"><Search/><input placeholder="Search" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={running} onChange={e=>setRunning(e.target.value)}><option value="">Running Status</option><option value="running">Moving</option><option value="stopped">Stopped</option></select></div>
   <Table headers={['Vehicle','Provider','Fleet Type','Running','IGN','Speed','GPS data','Full address','Latitude','Longitude','Street / Plot','Sector','Nearest location','Distance','City / Village','District','Division','PIN Code','State','Country','Location provider','Nearby provider','Last updated','Driver',...(canTrack?['Track Now']:[]),...(canManage?['Share']:[])]} rows={live.map(v=>{
    const resolved=gpsLocationBatch.items[v.vehicleId];
    const ignition=getIgnitionStatus(v.ignitionStatus??v.ignition);
-   return [<button className="vehicle-select" onClick={()=>setSelected(v)}>{v.vehicleNumber}</button>,v.noGpsData?'No GPS data':'WheelsEye',v.fleetType||'-',v.runningStatus||'Unknown',<span className={`ignition ${ignition==='ON'?'on':ignition==='OFF'?'off':''}`}>{ignition}</span>,speedText(v),v.noGpsData?'No GPS data':v.stale?'Stale':'Live',<LocationText
+   const ignitionText=ignition==='UNKNOWN'?'N/A':ignition;
+   const runningText=!v.runningStatus||v.runningStatus==='Unknown'?'N/A':v.runningStatus;
+   return [<button className="vehicle-select" onClick={()=>setSelected(v)}>{v.vehicleNumber}</button>,v.noGpsData?'No GPS data':v.provider||'N/A',v.fleetType||'-',runningText,<span className={`ignition ${ignition==='ON'?'on':ignition==='OFF'?'off':''}`}>{ignitionText}</span>,speedText(v),v.noGpsData?'No GPS data':v.stale?'Stale':'Live',<LocationText
     location={resolved?.location||v.location} current={resolved?.addressIsCurrent??v.addressIsCurrent}
     lat={resolved?.lat??v.lat} lng={resolved?.lng??v.lng} map={resolved?.map}
     vehicleId={v.vehicleId} loading={gpsLocationBatch.isLoading(v)}
@@ -1091,9 +1024,7 @@ function Gps(){
  <section className="gps-provider-settings"><h2>GPS provider settings</h2>{providerSettings.map(item=><div className="gps-provider-setting" key={item.provider}>
   <h3>{item.provider}</h3>
   <label><input type="checkbox" checked={item.enabled} onChange={event=>setProviderSettings(current=>current.map(setting=>setting.provider===item.provider?{...setting,enabled:event.target.checked}:setting))}/> Enabled</label>
-  <label>API base URL<input type="url" value={item.baseUrl} onChange={event=>setProviderSettings(current=>current.map(setting=>setting.provider===item.provider?{...setting,baseUrl:event.target.value}:setting))}/></label>
-  <p>Credentials are read from server environment variables: {item.credentialsReference}. They are not stored here.</p>
-  <p>Last sync: {item.lastSyncStatus} {item.lastSyncedAt?`· ${fmtIst(item.lastSyncedAt)}`:''}</p>{item.lastSyncError&&<p role="alert">{item.lastSyncError}</p>}
+  <p>Connection configuration is managed securely by the server.</p>
   <AnimatedButton variant="blue" loading={saving} onClick={()=>saveProviderSettings(item)}>Save provider settings</AnimatedButton>
  </div>)}</section>
  <IconUploader title="Running Vehicle icon" file={runningFile} setFile={setRunningFile} preview={settings.runningIcon}/><IconUploader title="Stopped Vehicle icon" file={stoppedFile} setFile={setStoppedFile} preview={settings.stoppedIcon}/><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>{setRunningFile(null);setStoppedFile(null)}}>Reset</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={saveIcons}>Save icons</AnimatedButton></div></div>:<HistoryTab vehicles={data.registeredVehicles||[]}/>}
@@ -1499,13 +1430,14 @@ function HistoryTab({vehicles}){
  const initialTo=new Date();
  const initialFrom=new Date(initialTo.getTime()-24*60*60*1000);
  const localInput=d=>{const x=new Date(d.getTime()-d.getTimezoneOffset()*60000);return x.toISOString().slice(0,16)};
- const provider='Wheelseye';
+ const [provider,setProvider]=useState('Wheelseye');
  const [vehicleNumber,setVehicleNumber]=useState('');
  const [from,setFrom]=useState(localInput(initialFrom));
  const [to,setTo]=useState(localInput(initialTo));
  const [rows,setRows]=useState([]);
  const [loading,setLoading]=useState(false);
- const available=vehicles.filter(v=>String(v.provider||'').toUpperCase()===provider.toUpperCase());
+ const available=vehicles.filter(v=>v.provider===provider);
+ const changeProvider=value=>{setProvider(value);setVehicleNumber('');setRows([])};
  const search=async e=>{
   e.preventDefault();setLoading(true);
   try{
@@ -1524,6 +1456,7 @@ function HistoryTab({vehicles}){
  };
  return <section className="history-panel">
   <form className="history-filters" onSubmit={search}>
+   <label>Provider<select value={provider} onChange={e=>changeProvider(e.target.value)}><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select></label>
    <label>Vehicle<select value={vehicleNumber} onChange={e=>setVehicleNumber(e.target.value)} required><option value="">Select vehicle</option>{available.map(v=><option key={v.vehicleNumber} value={v.vehicleNumber}>{v.vehicleNumber}</option>)}</select></label>
    <label>From<input type="datetime-local" value={from} max={to} onChange={e=>setFrom(e.target.value)} required/></label>
    <label>To<input type="datetime-local" value={to} max={localInput(new Date())} onChange={e=>setTo(e.target.value)} required/></label>

@@ -1,13 +1,15 @@
 const {normalizeVehicleNumber}=require('./vehicleIdentity');
+const {GPS_PROVIDERS}=require('./gpsProviders');
 
-const WHEELSEYE_ROW_KEYS=[
- 'data','vehicles','items','results','response','list','records','content','vehicleList','vehicleDetails'
+const PROVIDER_ROW_KEYS=[
+ 'data','vehicles','items','results','response','list','records','content','vehicleList',
+ 'vehicleDetails','live','liveVehicles','vehicleLocations','vehicleStatusList','vehicleInfoList'
 ];
 
 function findRows(value,depth=0){
  if(Array.isArray(value))return value;
  if(!value||typeof value!=='object'||depth>3)return null;
- for(const key of WHEELSEYE_ROW_KEYS){
+ for(const key of PROVIDER_ROW_KEYS){
   const rows=findRows(value[key],depth+1);
   if(rows)return rows;
  }
@@ -46,15 +48,12 @@ function normalizeIgnitionStatus(value){
  return 'UNKNOWN';
 }
 
-function normalizeRunningStatus(value,speed,ignition){
+function normalizeRunningStatus(value){
  const status=String(value||'').trim().toLowerCase();
  if(status.includes('moving')||status.includes('running'))return 'Moving';
  if(status.includes('idle'))return 'Idle';
  if(status.includes('stopped')||status==='stop')return 'Stopped';
- const numericSpeed=Number(speed);
- if(Number.isFinite(numericSpeed)&&numericSpeed>0)return 'Moving';
- if(Number.isFinite(numericSpeed)&&numericSpeed===0)return ignition==='ON'?'Idle':'Stopped';
- return ignition==='ON'?'Idle':'Unknown';
+ return 'Unknown';
 }
 
 function providerFields(record){
@@ -74,22 +73,33 @@ function providerFields(record){
 }
 
 function mapRecord(record,provider,startedAt){
- const rawNumber=firstValue(record,[
-  'vehicleNumber','vehicleNo','registrationNo','registration_number','vehicle_number','vehicle',
-  'rcNumber','name','VEHICLE_NUMBER','VEHICLE_NAME','vehicle_name'
+ const numberValue=firstValue(record,[
+  'vehicleNumber','vehicleNo','vehicle_no','registrationNo','registrationNumber',
+  'registration_number','registration_no','vehicle_number','licensePlate',
+  'vehicleRegistrationNumber','rcNumber','name','VEHICLE_NUMBER','VEHICLE_NAME','vehicle_name',
+  'vehicle.vehicleNumber','vehicle.registrationNumber','vehicle.licensePlate',
+  'vehicle.name','vehicle.number','vehicle'
  ]);
+ const rawNumber=typeof numberValue==='string'||typeof numberValue==='number'?numberValue:null;
  const rawLatitude=firstValue(record,[
-  'latitude','lat','LATITUDE','location.lat','location.latitude','gpsLocation.lat','currentLocation.lat'
+  'latitude','lat','LATITUDE','currentLatitude','gps.latitude','location.lat',
+  'location.latitude','gpsLocation.lat','gpsLocation.latitude','currentLocation.lat',
+  'currentLocation.latitude','lastLocation.latitude','position.latitude','currentPosition.latitude'
  ]);
  const rawLongitude=firstValue(record,[
-  'longitude','lng','lon','LONGITUDE','location.lng','location.longitude','gpsLocation.lng','currentLocation.lng'
+  'longitude','lng','lon','LONGITUDE','currentLongitude','gps.longitude','location.lng',
+  'location.longitude','gpsLocation.lng','gpsLocation.longitude','currentLocation.lng',
+  'currentLocation.longitude','lastLocation.longitude','position.longitude','currentPosition.longitude'
  ]);
- const rawSpeed=firstValue(record,['speed','vehicleSpeed','currentSpeed','speedKph','SPEED']);
- const rawIgnition=record.ignition??null;
+ const rawSpeed=firstValue(record,[
+  'speed','vehicleSpeed','currentSpeed','speedKph','SPEED','speedInKmph','vehicle.speed'
+ ]);
+ const rawIgnition=firstValue(record,['ignition','ignitionStatus','ignition_status','ignitionOn']);
  const rawTime=firstValue(record,[
   'gpsTime','timestamp','time','locationTime','lastSeen','updatedAt','lastUpdate','deviceTime',
   'TIMESTAMP','TIME','CREATE_DATE','gps_time','dttimeInEpoch','dttime','createdDate',
-  'createdDateReadable','lastUpdatedAt'
+  'createdDateReadable','lastUpdatedAt','lastLocationTime','lastGpsTime','lastGpsUpdateTime',
+  'gpsDateTime','dateTime','vehicle.lastLocationTime'
  ]);
  const number=normalizeVehicleNumber(rawNumber);
  const lat=coordinate(rawLatitude,-90,90);
@@ -106,10 +116,8 @@ function mapRecord(record,provider,startedAt){
  const rawHeading=firstValue(record,['heading','course','bearing','COURSE']);
  const numericHeading=rawHeading===null?null:Number(rawHeading);
  const heading=Number.isFinite(numericHeading)?((numericHeading%360)+360)%360:null;
- const ignitionForStatus=normalizeIgnitionStatus(rawIgnition);
  const runningStatus=normalizeRunningStatus(
-  firstValue(record,['runningStatus','running_status','movementStatus','MOVEMENT_STATUS']),
-  rawSpeed,ignitionForStatus
+  firstValue(record,['runningStatus','running_status','movementStatus','MOVEMENT_STATUS'])
  );
  const rawAddress=firstValue(record,[
   'readableLocation','formattedAddress','fullAddress','currentAddress','ADDRESS',
@@ -119,7 +127,7 @@ function mapRecord(record,provider,startedAt){
  return {
   vehicleNumber:number,lat,lng,speed:rawSpeed,ignition:rawIgnition,
   ignitionStatus:normalizeIgnitionStatus(rawIgnition),gpsTime,
-  provider:'Wheelseye',heading,
+  provider,heading,
   providerAddress:typeof rawAddress==='string'?rawAddress:'',
   providerFields:providerFields(record),runningStatus,
   providerVehicleId:record.vehicleId??record.VEHICLE_ID??record.vehicle_id??record.id,
@@ -129,7 +137,7 @@ function mapRecord(record,provider,startedAt){
 }
 
 function mapProviderPayload(payload,provider,{now=new Date()}={}){
- if(provider!=='Wheelseye')throw new Error('Unsupported GPS provider');
+ if(!GPS_PROVIDERS.includes(provider))throw new Error('Unsupported GPS provider');
  const sourceRows=findRows(payload);
  const rows=sourceRows||[];
  const result={records:[],received:rows.length,rejected:{},validResponse:Array.isArray(sourceRows)};

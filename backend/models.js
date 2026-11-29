@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const {normalizeVehicleNumber}=require('./services/vehicleIdentity');
+const {GPS_PROVIDERS}=require('./services/gpsProviders');
 
 const pagePermissionSchema=new mongoose.Schema({
   view:{type:Boolean,default:false},
@@ -22,7 +23,7 @@ const userSchema=new mongoose.Schema({
 },{timestamps:true});
 
 const vehicleGpsProviderSchema=new mongoose.Schema({
- name:{type:String,enum:['Wheelseye'],required:true},
+ name:{type:String,enum:GPS_PROVIDERS,required:true},
  vehicleId:String
 },{_id:false});
 
@@ -30,7 +31,7 @@ const vehicleSchema=new mongoose.Schema({
  vehicleNumber:{type:String,required:true,unique:true,set:normalizeVehicleNumber},
  normalizedVehicleNumber:{type:String,required:true},
  fleetType:{type:String,enum:['Own Fleet','Contract Fleet'],required:true},
- gpsLink:{type:String,enum:['Wheelseye'],required:true},
+ gpsLink:{type:String,enum:GPS_PROVIDERS,required:true},
  driver:{type:String,trim:true},
  mobile:{type:String,trim:true},
  plant:{type:String,trim:true},
@@ -58,7 +59,7 @@ const liveSchema=new mongoose.Schema({
  vehicleNumber:{type:String,required:true,unique:true,index:true,set:normalizeVehicleNumber},
  normalizedVehicleNumber:{type:String,required:true},lat:Number,lng:Number,speed:mongoose.Schema.Types.Mixed,
  ignition:{type:mongoose.Schema.Types.Mixed,default:null},ignitionStatus:{type:String,enum:['ON','OFF','UNKNOWN'],default:'UNKNOWN'},
- gpsTime:Date,syncedAt:Date,provider:{type:String,enum:['Wheelseye']},
+ gpsTime:Date,syncedAt:Date,provider:{type:String,enum:GPS_PROVIDERS},
  address:String,heading:Number,unregistered:{type:Boolean,default:false},stale:{type:Boolean,default:false},
  lastGoodTime:Date,runningStatus:{type:String,enum:['Moving','Stopped','Idle','Unknown'],default:'Unknown'},
  providerVehicleId:String,driverName:String,vehicleStatus:String,
@@ -123,7 +124,7 @@ const planSchema=new mongoose.Schema({
 planSchema.index({expiresAt:1},{expireAfterSeconds:0});
 
 const providerStatusSchema=new mongoose.Schema({
- provider:{type:String,enum:['Wheelseye'],unique:true},status:{type:String,enum:['Connected','Disconnected','Error'],default:'Disconnected'},
+ provider:{type:String,enum:GPS_PROVIDERS,unique:true},status:{type:String,enum:['Connected','Disconnected','Error'],default:'Disconnected'},
  lastAttemptTime:Date,lastSuccessTime:Date,lastErrorMessage:String,lastErrorCode:Number,lastErrorTime:Date,vehicleCount:{type:Number,default:0},
  vehiclesReceived:{type:Number,default:0},vehiclesNotResponding:{type:Number,default:0},
  syncErrors:{type:Number,default:0},inactiveVehiclesSkipped:{type:Number,default:0},
@@ -131,9 +132,8 @@ const providerStatusSchema=new mongoose.Schema({
  apiResponseStatus:Number
 },{timestamps:true});
 const gpsSettingSchema=new mongoose.Schema({
- provider:{type:String,enum:['Wheelseye'],required:true,unique:true},
+ provider:{type:String,enum:GPS_PROVIDERS,required:true,unique:true},
  enabled:{type:Boolean,default:true},
- baseUrl:{type:String,trim:true},
  credentialsReference:{type:String,required:true},
  lastSyncStatus:{type:String,enum:['Connected','Disconnected','Error','Disabled'],default:'Disconnected'},
  lastSyncError:{type:String,default:''},
@@ -179,8 +179,20 @@ const syncStatusSchema=new mongoose.Schema({
  lastSyncAt:Date,lastSyncType:{type:String,enum:['AUTO','MANUAL']},
  lastSyncStatus:{type:String,enum:['Successful','Failed']},
  lastError:{type:String,default:''},lastAutoSyncAt:Date,
- isSyncing:{type:Boolean,default:false},syncStartedAt:Date
+ isSyncing:{type:Boolean,default:false},syncStartedAt:Date,
+ lastRunAt:Date,lastStatus:{type:String,enum:['running','success','failed','skipped']},
+ lastErrorMessage:{type:String,default:''},syncedCount:{type:Number,default:0},
+ skippedCount:{type:Number,default:0},errorCount:{type:Number,default:0},
+ triggerSource:{type:String}
 },{timestamps:true});
+const gpsSyncRunSchema=new mongoose.Schema({
+ startedAt:{type:Date,required:true},finishedAt:Date,
+ status:{type:String,enum:['running','success','failed','skipped'],required:true},
+ lastError:{type:String,default:''},syncedCount:{type:Number,default:0},
+ skippedCount:{type:Number,default:0},errorCount:{type:Number,default:0},
+ triggerSource:{type:String,required:true}
+},{timestamps:true,collection:'gps_sync_runs'});
+gpsSyncRunSchema.index({startedAt:-1});
 const geocodeRequestSlotSchema=new mongoose.Schema({
  key:{type:String,required:true,unique:true},
  nextAllowedAt:{type:Date,required:true}
@@ -287,5 +299,6 @@ module.exports={
  GeocoderQuota:mongoose.model('GeocoderQuota',geocoderQuotaSchema,'geocoder_daily_usage'),
  Session:mongoose.model('Session',sessionSchema),SikkaAiChat:mongoose.model('SikkaAiChat',sikkaAiChatSchema,'SikkaAiChat'),
  GpsSyncLock:mongoose.model('GpsSyncLock',gpsSyncLockSchema),
- SyncStatus:mongoose.model('SyncStatus',syncStatusSchema,'sync_status')
+ SyncStatus:mongoose.model('SyncStatus',syncStatusSchema,'sync_status'),
+ GpsSyncRun:mongoose.model('GpsSyncRun',gpsSyncRunSchema)
 };

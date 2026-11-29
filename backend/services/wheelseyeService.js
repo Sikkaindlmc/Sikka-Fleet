@@ -2,7 +2,6 @@
 
 const axios = require('axios');
 
-const DEFAULT_URL = 'https://api.wheelseye.com/currentLoc';
 const DEFAULT_TIMEOUT_MS = 20000;
 const RETRY_DELAY_MS = 1000;
 
@@ -85,11 +84,14 @@ function describeError(error, token) {
  * Throws an Error with a readable message when anything goes wrong.
  */
 async function fetchLive({ baseUrl, timeoutMs } = {}) {
-  const environmentUrl = cleanEnv(process.env.WHEELSEYE_API_URL) || DEFAULT_URL;
+  const environmentUrl = cleanEnv(process.env.WHEELSEYE_API_URL);
   const configuredUrl = cleanEnv(baseUrl) || environmentUrl;
+  if (!configuredUrl) {
+    throw new Error('WheelsEye API URL is missing. Set WHEELSEYE_API_URL');
+  }
 
   const url = parseUrl(configuredUrl, 'WheelsEye API URL');
-  const environmentParsed = parseUrl(environmentUrl, 'WHEELSEYE_API_URL');
+  const environmentParsed = environmentUrl ? parseUrl(environmentUrl, 'WHEELSEYE_API_URL') : url;
 
   const accessToken =
     cleanEnv(process.env.WHEELSEYE_API_TOKEN) ||

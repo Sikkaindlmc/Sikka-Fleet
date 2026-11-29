@@ -1,22 +1,18 @@
 'use strict';
 
-require('dotenv').config({ path: require('path').join(__dirname, '..', '.env') });
-
 const cronJobOrgService = require('../services/cronJobOrgService');
 const axios = require('axios');
+const { getCronJobOrgConfig, getCronSecret } = require('../config/env');
 
 async function main() {
-  const secret = String(process.env.CRON_SECRET || '').trim();
+  const secret = getCronSecret();
   const job = await cronJobOrgService.getJob();
   if (secret.length < 32) {
     throw new Error('CRON_SECRET must be set to at least 32 characters before configuring the job');
   }
 
-  const apiBase = String(process.env.CRONJOB_API_BASE || 'https://api.cron-job.org')
-    .trim()
-    .replace(/\/+$/, '');
-  const apiKey = String(process.env.CRONJOB_API_KEY || '').trim();
-  const jobId = String(process.env.CRONJOB_JOB_ID || '').trim();
+  const { apiBase: configuredApiBase, apiKey, jobId } = getCronJobOrgConfig();
+  const apiBase = configuredApiBase.replace(/\/+$/, '');
   const headers = Array.isArray(job.extendedData?.headers)
     ? job.extendedData.headers.filter(header =>
       String(header?.name || '').toLowerCase() !== 'x-cron-secret'

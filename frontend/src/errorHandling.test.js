@@ -58,13 +58,12 @@ test('only plain object API responses are treated as structured result bodies',(
  assert.equal(isRecordResponse('invalid'),false);
 });
 
-test('GPS sync success requires an explicit success and provider result',()=>{
+test('GPS sync success requires only an explicit successful status',()=>{
  assert.equal(isGpsSyncSuccessful({
-  success:true,started:true,result:{Wheelseye:{status:'Connected'}}
+  success:true,started:true,totalVehiclesSynced:2
  }),true);
  assert.equal(isGpsSyncSuccessful(null),false);
- assert.equal(isGpsSyncSuccessful({success:true,result:null}),false);
- assert.equal(isGpsSyncSuccessful({success:true,result:{Wheelseye:null}}),false);
+ assert.equal(isGpsSyncSuccessful({success:true,started:false}),false);
  assert.equal(isGpsSyncSuccessful({success:false,result:{Wheelseye:{status:'Error'}}}),false);
 });
 

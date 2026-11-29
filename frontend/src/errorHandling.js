@@ -67,8 +67,7 @@ export function getErrorMessage(error,fallback=DEFAULT_ERROR_MESSAGE){
 }
 
 export function isGpsSyncSuccessful(response){
- return response?.success===true&&response?.started!==false&&isRecord(response.result)&&
-  Object.values(response.result).some(isRecord);
+ return response?.success===true&&response?.started!==false;
 }
 
 export function getGpsSyncErrorDetails(response){

@@ -3,6 +3,8 @@ const {
 }=require('./vehicleIdentity');
 const {normalizeIgnitionStatus}=require('./gpsProviderData');
 const vehicleNumberKey=normalizeVehicleNumber;
+const {GPS_PROVIDERS,primaryGpsProvider}=require('./gpsProviders');
+const {getPlantRadiusMeters}=require('./plantGeofence');
 
 function readableAddress(record){
  if(record?.addressIsCurrent===false&&validGps(record))return `${record.lat}, ${record.lng}`;
@@ -41,7 +43,7 @@ function nearestPlant(record,plants){
  let nearest=null,distance=Infinity;
  for(const plant of plants){
   const next=haversine({lat:Number(record.lat),lng:Number(record.lng)},{lat:Number(plant.lat),lng:Number(plant.lng)});
-  if(next<=Number(plant.radius)&&next<distance){nearest=plant;distance=next}
+  if(next<=getPlantRadiusMeters(plant)&&next<distance){nearest=plant;distance=next}
  }
  return nearest;
 }
@@ -56,6 +58,8 @@ function preferredVehicle(records){
 
 function preferredLive(records,vehicle){
  return [...records].sort((a,b)=>{
+  const validDifference=Number(validGps(b))-Number(validGps(a));
+  if(validDifference)return validDifference;
   const providerLinked=provider=>{
    const normalized=String(provider||'').toUpperCase();
    return normalized===String(vehicle?.gpsLink||'').toUpperCase()||
@@ -63,16 +67,9 @@ function preferredLive(records,vehicle){
   };
   const providerDifference=Number(providerLinked(b.provider))-Number(providerLinked(a.provider));
   if(providerDifference)return providerDifference;
-  const validDifference=Number(validGps(b))-Number(validGps(a));
-  if(validDifference)return validDifference;
   return new Date(b.gpsTime||0)-new Date(a.gpsTime||0)||
    new Date(b.syncedAt||b.updatedAt||0)-new Date(a.syncedAt||a.updatedAt||0);
  })[0];
-}
-
-function hasWheelsEyeProvider(vehicle){
- return String(vehicle?.gpsLink||'').toUpperCase()==='WHEELSEYE'||
-  (vehicle?.gpsProviders||[]).some(link=>String(link?.name||'').toUpperCase()==='WHEELSEYE');
 }
 
 function selectCurrentStays(records,liveByNumber,plants,registeredNumbers){
@@ -81,7 +78,7 @@ function selectCurrentStays(records,liveByNumber,plants,registeredNumbers){
  for(const vehicleNumber of registeredNumbers){
   const stays=stayGroups.get(vehicleNumber)||[];
   const live=liveByNumber.get(vehicleNumber);
-  if(live&&!live.stale&&validGps(live)){
+  if(live&&validGps(live)){
    const nearest=nearestPlant(live,plants);
    if(!nearest)continue;
    const eligible=stays
@@ -144,12 +141,13 @@ async function getCurrentVehicle(models,vehicleNumber,{includeInactive=false}={}
  const storedNumber=normalizeVehicleNumber(vehicle.vehicleNumber);
  const matcher=vehicleNumberRegex(storedNumber);
  const [allLive,allStays,plants]=await Promise.all([
-  models.VehicleLiveStatus.find({vehicleNumber:matcher,provider:'Wheelseye'}).lean(),
+  models.VehicleLiveStatus.find({vehicleNumber:matcher,provider:{$in:GPS_PROVIDERS}}).lean(),
   models.VehiclePlantStay.find({vehicle:matcher,exitTime:null}).populate('plant').lean(),
   models.Plant.find({status:'Active'}).lean()
  ]);
- const live=hasWheelsEyeProvider(vehicle)
-  ?preferredLive(allLive.filter(item=>normalizeVehicleNumber(item.vehicleNumber)===storedNumber&&item.provider==='Wheelseye'),vehicle)||null
+ const provider=primaryGpsProvider(vehicle);
+ const live=provider
+  ?preferredLive(allLive.filter(item=>normalizeVehicleNumber(item.vehicleNumber)===storedNumber&&item.provider===provider),vehicle)||null
   :null;
  const stayRecords=allStays.filter(item=>normalizeVehicleNumber(item.vehicle)===storedNumber);
  const stays=selectCurrentStays(stayRecords,new Map([[storedNumber,live]]),plants,new Set([storedNumber]));
@@ -158,46 +156,46 @@ async function getCurrentVehicle(models,vehicleNumber,{includeInactive=false}={}
 }
 
 async function getOperationalSnapshot(models,now=new Date(),{includeMetadata=true}={}){
- const [plants,rawVehicles,rawStays,providers,lastSync]=await Promise.all([
+ const [plants,rawVehicles,rawStays]=await Promise.all([
   models.Plant.find({status:'Active'}).lean(),
-  models.Vehicle.find({status:'Active'}).select('vehicleNumber fleetType gpsLink providerVehicleId gpsProviders driver mobile plant createdAt updatedAt').lean(),
-  models.VehiclePlantStay.find({exitTime:null}).populate('plant').lean(),
-  includeMetadata?models.GpsProviderStatus.find({provider:'Wheelseye'}).lean():Promise.resolve([]),
-  includeMetadata?models.SyncLog.findOne().sort({startedAt:-1})
-   .select('startedAt finishedAt type success status totalRegisteredVehicles successfulVehicles failedVehicles').lean():Promise.resolve(null)
+  models.Vehicle.find({}).select('vehicleNumber fleetType gpsLink providerVehicleId gpsProviders driver mobile plant createdAt updatedAt status').lean(),
+  models.VehiclePlantStay.find({exitTime:null}).populate('plant').lean()
  ]);
  const vehicles=[...groupByVehicleNumber(rawVehicles).entries()].map(([vehicleNumber,records])=>({
   ...preferredVehicle(records),vehicleNumber,normalizedVehicleNumber:vehicleNumber
  }));
- const wheelsEyeVehicles=vehicles.filter(hasWheelsEyeProvider);
+ const gpsVehicles=vehicles;
  const vehicleByNumber=new Map(vehicles.map(vehicle=>[vehicleNumberKey(vehicle.vehicleNumber),vehicle]));
- const wheelsEyeNumbers=new Set(wheelsEyeVehicles.map(vehicle=>vehicleNumberKey(vehicle.vehicleNumber)));
- const rawLive=await models.VehicleLiveStatus.find({provider:'Wheelseye'}).lean();
+ const registeredNumbers=new Set(gpsVehicles.map(vehicle=>vehicleNumberKey(vehicle.vehicleNumber)));
+ const rawLive=await models.VehicleLiveStatus.find({provider:{$in:GPS_PROVIDERS}}).lean();
  const liveByNumber=new Map();
  for(const [vehicleNumber,records] of groupByVehicleNumber(rawLive).entries()){
   const vehicle=vehicleByNumber.get(vehicleNumber);
-  if(!vehicle||!wheelsEyeNumbers.has(vehicleNumber))continue;
-  const selected=preferredLive(records,vehicle);
+  if(!vehicle||!registeredNumbers.has(vehicleNumber))continue;
+  const provider=primaryGpsProvider(vehicle);
+  const matchingProvider=provider?records.filter(record=>record.provider===provider):[];
+  const selected=preferredLive(matchingProvider.length?matchingProvider:records,vehicle);
   if(selected)liveByNumber.set(vehicleNumber,{...selected,vehicleNumber,normalizedVehicleNumber:vehicleNumber});
  }
  const live=[...liveByNumber.values()].sort((a,b)=>a.vehicleNumber.localeCompare(b.vehicleNumber));
- const currentStays=selectCurrentStays(rawStays,liveByNumber,plants,wheelsEyeNumbers);
+ const currentStays=selectCurrentStays(rawStays,liveByNumber,plants,registeredNumbers);
  const groups=plants.map(plant=>{
   const rows=[...currentStays.values()].filter(stay=>stay.plant&&String(stay.plant._id)===String(plant._id)).map(stay=>{
    const gps=liveByNumber.get(vehicleNumberKey(stay.vehicle));
+   const data=validGps(gps)?gps:null;
    return {
     vehicleNumber:stay.vehicle,
     vehicleId:String(vehicleByNumber.get(vehicleNumberKey(stay.vehicle))?._id||''),
     entryTime:stay.entryTime,...elapsedStay(stay.entryTime,now),
-    location:readableAddress(gps),addressIsCurrent:Boolean(gps?.addressIsCurrent),
-    street:gps?.street||'',galiNumber:gps?.galiNumber||'',road:gps?.road||'',
-    nearby:gps?.nearby||'',city:gps?.city||'',cityOrVillage:gps?.cityOrVillage||gps?.city||'',
-    district:gps?.district||'',
-    state:gps?.state||'',pincode:gps?.pincode||'',
-    lat:gps?.lat??null,lng:gps?.lng??null,gpsTime:gps?.gpsTime??null,
-    speed:gps?.speed??'N/A',ignition:gps?.ignition??'N/A',
-    ignitionStatus:normalizeIgnitionStatus(gps?.ignitionStatus??gps?.ignition),
-    provider:gps?.provider||null,hasGps:Boolean(gps),stale:Boolean(gps?.stale)
+    location:data?readableAddress(data):'No GPS data',addressIsCurrent:Boolean(data?.addressIsCurrent),
+    street:data?.street||'',galiNumber:data?.galiNumber||'',road:data?.road||'',
+    nearby:data?.nearby||'',city:data?.city||'',cityOrVillage:data?.cityOrVillage||data?.city||'',
+    district:data?.district||'',
+    state:data?.state||'',pincode:data?.pincode||'',
+    lat:data?.lat??null,lng:data?.lng??null,gpsTime:data?.gpsTime??null,
+    speed:data?.speed??'N/A',ignition:data?.ignition??'N/A',
+    ignitionStatus:normalizeIgnitionStatus(data?.ignitionStatus??data?.ignition),
+    provider:data?.provider||null,hasGps:Boolean(data),noGpsData:!data,stale:Boolean(data?.stale)
    };
   });
   return {
@@ -206,74 +204,121 @@ async function getOperationalSnapshot(models,now=new Date(),{includeMetadata=tru
   };
  });
  const inPlants=new Set(currentStays.keys());
- const transitLive=live.filter(record=>!inPlants.has(vehicleNumberKey(record.vehicleNumber)));
- const transitNumbers=transitLive.map(record=>record.vehicleNumber);
+ const transitVehicles=vehicles.filter(vehicle=>!inPlants.has(vehicleNumberKey(vehicle.vehicleNumber)));
+ const transitNumbers=transitVehicles.map(vehicle=>vehicleNumberKey(vehicle.vehicleNumber));
  const lastStays=transitNumbers.length
-  ?await models.VehiclePlantStay.find({vehicle:{$in:transitNumbers}})
-   .sort({vehicle:1,exitTime:-1,entryTime:-1}).populate('plant').lean()
+  ?await models.VehiclePlantStay.find({normalizedVehicleNumber:{$in:transitNumbers}})
+   .sort({exitTime:-1,entryTime:-1}).populate('plant').lean()
   :[];
  const lastStayByVehicle=new Map();
  for(const stay of lastStays){
-  if(!lastStayByVehicle.has(stay.vehicle))lastStayByVehicle.set(stay.vehicle,stay);
+  const vehicleNumber=vehicleNumberKey(stay.vehicle);
+  if(!lastStayByVehicle.has(vehicleNumber))lastStayByVehicle.set(vehicleNumber,stay);
  }
- const transitRows=transitLive.map(record=>({
-  vehicleId:String(vehicleByNumber.get(vehicleNumberKey(record.vehicleNumber))?._id||''),
-  vehicleNumber:record.vehicleNumber,
-  leftPlant:lastStayByVehicle.get(record.vehicleNumber)?.plant?.name||'Not recorded',
-  location:readableAddress(record),addressIsCurrent:Boolean(record.addressIsCurrent),
-  street:record.street||'',galiNumber:record.galiNumber||'',road:record.road||'',
-  nearby:record.nearby||'',city:record.city||'',cityOrVillage:record.cityOrVillage||record.city||'',
-  district:record.district||'',
-  state:record.state||'',pincode:record.pincode||'',
-  latitude:record.lat,longitude:record.lng,lastGpsUpdatedAt:record.gpsTime,
-  speed:record.speed,ignition:record.ignition,
-  ignitionStatus:normalizeIgnitionStatus(record.ignitionStatus??record.ignition),
-  provider:record.provider,stale:Boolean(record.stale)
- }));
- const trackingRows=wheelsEyeVehicles.map(vehicle=>{
+ const transitRows=transitVehicles.map(vehicle=>{
   const record=liveByNumber.get(vehicleNumberKey(vehicle.vehicleNumber));
-  return record?{
-   ...record,vehicleId:String(vehicle._id||''),location:readableAddress(record),fleetType:vehicle.fleetType,
-   driver:vehicle.driver||'',driverName:record.driverName||vehicle.driver||'',
+  const data=validGps(record)?record:null;
+  const lastStay=lastStayByVehicle.get(vehicleNumberKey(vehicle.vehicleNumber));
+  return {
+   vehicleId:String(vehicle._id||''),vehicleNumber:vehicle.vehicleNumber,
+   leftPlant:lastStay?.plant?.name||'Not recorded',
+   location:data?readableAddress(data):'No GPS data',
+   addressIsCurrent:Boolean(data?.addressIsCurrent),
+   street:data?.street||'',galiNumber:data?.galiNumber||'',road:data?.road||'',
+   nearby:data?.nearby||'',city:data?.city||'',cityOrVillage:data?.cityOrVillage||data?.city||'',
+   district:data?.district||'',state:data?.state||'',pincode:data?.pincode||'',
+   latitude:data?.lat??null,longitude:data?.lng??null,lastGpsUpdatedAt:data?.gpsTime??null,
+   speed:data?.speed??'N/A',ignition:data?.ignition??'N/A',
+   ignitionStatus:normalizeIgnitionStatus(data?.ignitionStatus??data?.ignition),
+   provider:data?.provider||primaryGpsProvider(vehicle),stale:Boolean(data?.stale),
+   noGpsData:!data
+  };
+ });
+ const trackingRows=gpsVehicles.map(vehicle=>{
+  const record=liveByNumber.get(vehicleNumberKey(vehicle.vehicleNumber));
+  const provider=primaryGpsProvider(vehicle);
+  const data=validGps(record)?record:null;
+  return data?{
+   ...data,vehicleId:String(vehicle._id||''),location:readableAddress(data),fleetType:vehicle.fleetType,
+   driver:vehicle.driver||'',driverName:data.driverName||vehicle.driver||'',
    mobile:vehicle.mobile||'',plant:vehicle.plant||''
   }:{
    vehicleId:String(vehicle._id||''),vehicleNumber:vehicle.vehicleNumber,
    normalizedVehicleNumber:vehicleNumberKey(vehicle.vehicleNumber),
-   provider:'Wheelseye',fleetType:vehicle.fleetType,driver:vehicle.driver||'',
+   provider:provider||'N/A',fleetType:vehicle.fleetType,driver:vehicle.driver||'',
    mobile:vehicle.mobile||'',plant:vehicle.plant||'',speed:'N/A',ignition:'N/A',
    ignitionStatus:'UNKNOWN',
-   runningStatus:'Unknown',location:'Location unavailable',addressIsCurrent:false,
+   runningStatus:'Unknown',location:'No GPS data',addressIsCurrent:false,
    lat:null,lng:null,stale:false,noGpsData:true
   };
  }).sort((a,b)=>a.vehicleNumber.localeCompare(b.vehicleNumber));
  const freshRows=trackingRows.filter(record=>!record.stale&&!record.noGpsData);
+ const activeNumbers=new Set(gpsVehicles
+  .filter(vehicle=>vehicle.status!=='Inactive')
+  .map(vehicle=>vehicleNumberKey(vehicle.vehicleNumber)));
+ const dashboardPlants=groups.map(plant=>{
+  const rows=plant.rows.filter(row=>activeNumbers.has(vehicleNumberKey(row.vehicleNumber)));
+  return {...plant,count:rows.length,rows};
+ });
+ const dashboardTransitRows=transitRows.filter(row=>activeNumbers.has(vehicleNumberKey(row.vehicleNumber)));
  return {
   plants:groups,
+  dashboard:{
+   plants:dashboardPlants,
+   transit:{count:dashboardTransitRows.length,rows:dashboardTransitRows}
+  },
   plantRecords:plants,
   openStays:[...currentStays.values()],
   transit:{count:transitRows.length,rows:transitRows},
   live:trackingRows,
   liveRecords:live,
-  registeredVehicles:wheelsEyeVehicles.map(vehicle=>({
+  registeredVehicles:gpsVehicles.map(vehicle=>({
    vehicleNumber:vehicle.vehicleNumber,
-   provider:'Wheelseye',
+   status:vehicle.status||'Active',
+   provider:primaryGpsProvider(vehicle),
    providerVehicleId:vehicle.providerVehicleId||liveByNumber.get(vehicle.vehicleNumber)?.providerVehicleId
   })),
-  registeredCount:wheelsEyeVehicles.length,
+  registeredCount:gpsVehicles.length,
+  activeRegisteredCount:activeNumbers.size,
   summary:{
    moving:freshRows.filter(record=>record.runningStatus==='Moving').length,
    stopped:freshRows.filter(record=>record.runningStatus==='Stopped').length,
    ignitionOn:trackingRows.filter(record=>normalizeIgnitionStatus(record.ignitionStatus??record.ignition)==='ON').length,
    ignitionOff:trackingRows.filter(record=>normalizeIgnitionStatus(record.ignitionStatus??record.ignition)==='OFF').length,
    ignitionUnknown:trackingRows.filter(record=>normalizeIgnitionStatus(record.ignitionStatus??record.ignition)==='UNKNOWN').length,
-   notResponding:Math.max(0,wheelsEyeVehicles.length-new Set(freshRows.map(record=>record.vehicleNumber)).size),
-   apiErrors:providers.filter(provider=>provider.status==='Error').length
-  },
-  providers:providers.filter(provider=>provider.provider==='Wheelseye'),lastSync
+   notResponding:Math.max(0,gpsVehicles.length-new Set(freshRows.map(record=>record.vehicleNumber)).size)
+  }
+ };
+}
+
+function getVehicleConsistency(snapshot){
+ const registeredVehicles=snapshot?.registeredVehicles||[];
+ const registeredNumbers=[...new Set(registeredVehicles
+  .map(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)).filter(Boolean))].sort();
+ const activeNumbers=[...new Set(registeredVehicles
+  .filter(vehicle=>vehicle.status!=='Inactive')
+  .map(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)).filter(Boolean))].sort();
+ const dashboard=snapshot?.dashboard||{
+  plants:snapshot?.plants||[],transit:snapshot?.transit||{rows:[]}
+ };
+ const dashboardNumbers=new Set([
+  ...(dashboard.plants||[]).flatMap(plant=>plant.rows||[]),
+  ...(dashboard.transit?.rows||[])
+ ].map(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)).filter(Boolean));
+ const gpsTrackNumbers=new Set((snapshot?.live||[])
+  .map(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)).filter(Boolean));
+ return {
+  registeredCount:registeredNumbers.length,
+  activeRegisteredCount:activeNumbers.length,
+  dashboardCount:dashboardNumbers.size,
+  gpsTrackCount:gpsTrackNumbers.size,
+  missingFromDashboard:activeNumbers.filter(number=>!dashboardNumbers.has(number)),
+  missingFromGpsTrack:registeredNumbers.filter(number=>!gpsTrackNumbers.has(number))
  };
 }
 
 module.exports={
  getActivePlantRecords,getActiveVehicle,getCurrentVehicle,getOperationalSnapshot,getPlantAvailability,
+ getVehicleConsistency,
  normalizeVehicleNumber,readableAddress
 };

@@ -2,6 +2,7 @@ const path=require('path');
 require('dotenv').config({path:path.join(__dirname,'..','.env')});
 const mongoose=require('mongoose');
 const M=require('../models');
+const {GPS_PROVIDERS}=require('../services/gpsProviders');
 
 function providerFilter(value){
  const escaped=value.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
@@ -18,8 +19,8 @@ async function main(){
  const providerIndex=args.indexOf('--provider');
  const target=providerIndex>=0?String(args[providerIndex+1]||'').trim():'';
  const apply=args.includes('--apply');
- if(!target||target.toLowerCase()==='wheelseye'){
-  throw new Error('Provide a non-WheelsEye provider with --provider');
+ if(!target||GPS_PROVIDERS.some(provider=>provider.toLowerCase()===target.toLowerCase())){
+  throw new Error('Provide an unsupported legacy provider with --provider');
  }
  const uri=process.env.MONGO_URI||process.env.MONGODB_URI;
  if(!uri)throw new Error('MONGO_URI or MONGODB_URI must be configured');

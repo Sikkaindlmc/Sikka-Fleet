@@ -4,6 +4,7 @@ const express = require('express');
 const cronJobOrgService = require('../services/cronJobOrgService');
 
 const ALLOWED_INTERVALS = new Set([5, 10, 15, 30, 60]);
+let lastFallbackDiagnosticAt = 0;
 
 function toIso(value) {
   if (value === null || value === undefined || value === '') return null;
@@ -12,12 +13,6 @@ function toIso(value) {
     ? new Date(numeric < 1e12 ? numeric * 1000 : numeric)
     : new Date(value);
   return Number.isFinite(date.getTime()) ? date.toISOString() : null;
-}
-
-function normalizeStatus(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const status = String(value ?? '').trim().toLowerCase();
-  return ['ok', 'success', 'successful', 'succeeded', '1'].includes(status) ? 'OK' : 'failed';
 }
 
 function inferIntervalMinutes(schedule = {}) {
@@ -37,46 +32,107 @@ function inferIntervalMinutes(schedule = {}) {
   return null;
 }
 
-function durationInMilliseconds(value) {
-  const duration = Number(value);
-  if (!Number.isFinite(duration) || duration < 0) return null;
-  return Math.round(duration * 1000);
+function durationInMilliseconds(startedAt, finishedAt) {
+  if (!startedAt || !finishedAt) return null;
+  const duration = new Date(finishedAt).getTime() - new Date(startedAt).getTime();
+  return Number.isFinite(duration) && duration >= 0 ? duration : null;
 }
 
-function recentHistoryItem(item) {
+function recentHistoryItem(run) {
   return {
-    time: toIso(item.date ?? item.datePlanned),
-    status: normalizeStatus(item.status),
-    httpStatus: item.httpStatus ?? null,
-    durationMs: durationInMilliseconds(item.duration),
-    statusText: String(item.statusText || '')
+    time: toIso(run.startedAt),
+    status: run.status === 'success' ? 'OK' : run.status,
+    httpStatus: null,
+    durationMs: durationInMilliseconds(run.startedAt, run.finishedAt),
+    triggerSource: run.triggerSource,
+    syncedCount: Number(run.syncedCount) || 0,
+    skippedCount: Number(run.skippedCount) || 0,
+    errorCount: Number(run.errorCount) || 0
   };
 }
 
-function createSchedulerRouter({ auth, requireAdmin }) {
+function legacyHistoryItem(run) {
+  const summary = run.result?.syncSummary || {};
+  const status = run.status === 'Skipped'
+    ? 'skipped'
+    : run.success ? 'OK' : 'failed';
+  return {
+    time: toIso(run.startedAt),
+    status,
+    httpStatus: null,
+    durationMs: durationInMilliseconds(run.startedAt, run.finishedAt),
+    triggerSource: run.type === 'auto' ? 'legacy-auto' : 'legacy-manual',
+    syncedCount: Number(run.result?.totalVehiclesSynced ?? run.successfulVehicles) || 0,
+    skippedCount: (Number(summary.inactiveVehiclesSkipped) || 0) +
+      (Number(summary.unregisteredGpsRecordsIgnored) || 0),
+    errorCount: Number(summary.actualErrors ?? run.failedVehicles) || 0
+  };
+}
+
+function fallbackReason(error) {
+  if (Number(error.statusCode) === 404 || /job was not found/i.test(error.message || '')) {
+    return 'job_not_found';
+  }
+  if (/not configured|missing or invalid/i.test(error.message || '')) return 'credentials_missing';
+  return 'temporarily_unavailable';
+}
+
+function controlError(res, error, fallbackMessage) {
+  const status = Number(error.statusCode) || 502;
+  cronJobOrgService.invalidateCache();
+  const message = error.name === 'CronJobOrgError'
+    ? 'External scheduler unavailable; GPS sync remains available'
+    : error.message || fallbackMessage;
+  return res.status(status === 404 ? 503 : status).json({ error: message });
+}
+
+function createSchedulerRouter({ auth, requireAdmin, models, recoverStale }) {
   const router = express.Router();
 
   router.get('/status', auth, requireAdmin, async (_req, res) => {
-    try {
-      const [job, historyResponse] = await Promise.all([
-        cronJobOrgService.getJob(),
-        cronJobOrgService.getHistory(10)
-      ]);
-      const lastDurationMs = durationInMilliseconds(job.lastDuration);
-      return res.json({
-        enabled: Boolean(job.enabled),
-        title: String(job.title || ''),
-        lastStatus: normalizeStatus(job.lastStatus),
-        lastExecution: toIso(job.lastExecution),
-        nextExecution: toIso(job.nextExecution),
-        intervalMinutes: inferIntervalMinutes(job.schedule),
-        lastDurationMs,
-        recentHistory: historyResponse.history.slice(0, 10).map(recentHistoryItem)
+    await recoverStale();
+    const [jobResult, configuration, gpsRuns, legacyRuns] = await Promise.all([
+      cronJobOrgService.getJob()
+        .then(job => ({ job }))
+        .catch(error => ({ error })),
+      models.GpsSyncConfiguration.findOne({ key: 'global' }).lean(),
+      models.GpsSyncRun.find({}).sort({ startedAt: -1 }).limit(10).lean(),
+      models.SyncLog.find({}).sort({ finishedAt: -1 }).limit(10).lean()
+    ]);
+    const job = jobResult.job || null;
+    const fallback = !job;
+    if (fallback && Date.now() - lastFallbackDiagnosticAt > 60 * 1000) {
+      lastFallbackDiagnosticAt = Date.now();
+      console.warn('[scheduler] External scheduler unavailable; using database sync history', {
+        reason: fallbackReason(jobResult.error)
       });
-    } catch (error) {
-      const status = Number(error.statusCode) || 502;
-      return res.status(status).json({ error: error.message || 'Scheduler status unavailable' });
     }
+    const recentHistory = gpsRuns.length
+      ? gpsRuns.map(recentHistoryItem)
+      : legacyRuns.map(legacyHistoryItem);
+    const latestRun = recentHistory[0] || null;
+    const persistent = configuration?.schedulerMode === 'persistent';
+
+    return res.json({
+      linked: Boolean(job),
+      statusSource: 'database',
+      schedulerMode: job ? 'cron-job.org' : configuration?.schedulerMode || 'fallback',
+      fallbackMessage: fallback ? 'External scheduler not linked / using fallback sync' : '',
+      enabled: job ? Boolean(job.enabled) : Boolean(persistent && configuration?.enabled !== false),
+      title: String(job?.title || ''),
+      lastStatus: latestRun?.status === 'OK' ? 'success' : latestRun?.status || null,
+      lastExecution: latestRun?.time || null,
+      nextExecution: job ? toIso(job.nextExecution) : toIso(configuration?.nextExecutionAt),
+      intervalMinutes: job
+        ? inferIntervalMinutes(job.schedule) || 30
+        : Number(configuration?.intervalMinutes) || 30,
+      lastDurationMs: latestRun?.durationMs ?? null,
+      syncedCount: Number(latestRun?.syncedCount) || 0,
+      skippedCount: Number(latestRun?.skippedCount) || 0,
+      errorCount: Number(latestRun?.errorCount) || 0,
+      triggerSource: latestRun?.triggerSource || null,
+      recentHistory
+    });
   });
 
   router.post('/enable', auth, requireAdmin, async (_req, res) => {
@@ -84,8 +140,7 @@ function createSchedulerRouter({ auth, requireAdmin }) {
       const job = await cronJobOrgService.setEnabled(true);
       return res.json({ enabled: Boolean(job.enabled) });
     } catch (error) {
-      return res.status(Number(error.statusCode) || 502)
-        .json({ error: error.message || 'Could not enable scheduler' });
+      return controlError(res, error, 'Could not enable scheduler');
     }
   });
 
@@ -94,8 +149,7 @@ function createSchedulerRouter({ auth, requireAdmin }) {
       const job = await cronJobOrgService.setEnabled(false);
       return res.json({ enabled: Boolean(job.enabled) });
     } catch (error) {
-      return res.status(Number(error.statusCode) || 502)
-        .json({ error: error.message || 'Could not disable scheduler' });
+      return controlError(res, error, 'Could not disable scheduler');
     }
   });
 
@@ -111,8 +165,7 @@ function createSchedulerRouter({ auth, requireAdmin }) {
         nextExecution: toIso(job.nextExecution)
       });
     } catch (error) {
-      return res.status(Number(error.statusCode) || 502)
-        .json({ error: error.message || 'Could not update scheduler interval' });
+      return controlError(res, error, 'Could not update scheduler interval');
     }
   });
 

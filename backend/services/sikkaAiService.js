@@ -5,6 +5,8 @@ const {
 }=require('./vehicleIdentity');
 const {GPS_SYNC_INTERVAL_MS}=require('./gpsSyncSchedule');
 const {getActivePlanExpiryFilter}=require('./planExpiry');
+const {getPlantRadiusMeters}=require('./plantGeofence');
+const {GPS_PROVIDERS,vehicleGpsProviders,primaryGpsProvider}=require('./gpsProviders');
 
 const DAY_MS=24*60*60*1000;
 const CHAT_TTL_MS=7*DAY_MS;
@@ -267,12 +269,11 @@ function validCoordinates(lat,lng){
 }
 
 function hasGpsConfiguration(vehicle){
- return vehicle?.gpsLink===GPS_PROVIDER||
-  (vehicle?.gpsProviders||[]).some(provider=>provider?.name===GPS_PROVIDER);
+ return vehicleGpsProviders(vehicle).length>0;
 }
 
 function isSupportedGpsRecord(record){
- return record?.provider===GPS_PROVIDER;
+ return GPS_PROVIDERS.includes(record?.provider);
 }
 
 function isCurrentGpsRecord(record,now){
@@ -306,7 +307,7 @@ async function getAiGpsVehicleRows(models,now){
  const [registered,liveRecords,plants,openStays]=await Promise.all([
   models.Vehicle.find({status:'Active'})
    .select('vehicleNumber gpsLink gpsProviders status').lean(),
-  models.VehicleLiveStatus.find({provider:GPS_PROVIDER})
+  models.VehicleLiveStatus.find({provider:{$in:GPS_PROVIDERS}})
    .select('vehicleNumber lat lng address readableLocation street galiNumber road nearby locality city cityOrVillage district state pincode addressIsCurrent gpsTime syncedAt updatedAt stale provider speed ignition runningStatus vehicleStatus').lean(),
   models.Plant.find({status:'Active'}).lean(),
   models.VehiclePlantStay.find({exitTime:null}).populate('plant').lean()
@@ -319,7 +320,9 @@ async function getAiGpsVehicleRows(models,now){
  for(const [vehicleNumber,vehicles] of registeredByNumber){
   const vehicle=vehicles[0];
   if(!hasGpsConfiguration(vehicle))continue;
-  const records=(liveByNumber.get(vehicleNumber)||[]).filter(isSupportedGpsRecord);
+  const provider=primaryGpsProvider(vehicle);
+  const records=(liveByNumber.get(vehicleNumber)||[])
+   .filter(record=>isSupportedGpsRecord(record)&&record.provider===provider);
   const lastGps=latestGpsRecord(records,now);
   const current=isCurrentGpsRecord(lastGps,now);
   const currentStays=staysByNumber.get(vehicleNumber)||[];
@@ -328,7 +331,7 @@ async function getAiGpsVehicleRows(models,now){
   if(current){
    for(const plant of plants){
     if(!validCoordinates(plant.lat,plant.lng)||!Number.isFinite(Number(plant.radius)))continue;
-    const insideGeofence=distanceMeters(lastGps,plant)<=Number(plant.radius);
+    const insideGeofence=distanceMeters(lastGps,plant)<=getPlantRadiusMeters(plant);
     if(!insideGeofence)continue;
     const recordedStay=currentStays.find(stay=>String(stay.plant?._id||stay.plant)===String(plant._id));
     if(recordedStay){
@@ -343,12 +346,12 @@ async function getAiGpsVehicleRows(models,now){
     candidatePlants.push({plant,stay,confirmed:false});
    }
   }
-  const provider=lastGps?.provider||GPS_PROVIDER;
+  const providerName=lastGps?.provider||provider||GPS_PROVIDER;
   const status=current
    ?lastGps.runningStatus||'GPS current'
    :lastGps?'Stale':'GPS data unavailable';
   const base={
-   vehicleId:String(vehicle._id||''),vehicleNumber,provider,lat:lastGps?.lat??null,lng:lastGps?.lng??null,
+   vehicleId:String(vehicle._id||''),vehicleNumber,provider:providerName,lat:lastGps?.lat??null,lng:lastGps?.lng??null,
    location:lastGps?readableLocation(lastGps):'Location unavailable',
    street:lastGps?.street||'',galiNumber:lastGps?.galiNumber||'',road:lastGps?.road||'',
    nearby:lastGps?.nearby||'',city:lastGps?.city||'',
@@ -570,7 +573,7 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
 
  if(/\b(sync|provider|gps status|connection|data status)\b/.test(normalized)){
   if(!hasPageAccess(permissions,'gpsTrack'))return accessDenied(language,'gpsTrack');
-  const providers=await models.GpsProviderStatus.find({provider:GPS_PROVIDER})
+  const providers=await models.GpsProviderStatus.find({provider:{$in:GPS_PROVIDERS}})
    .select('provider status lastSuccessTime vehicleCount vehiclesReceived vehiclesNotResponding')
    .lean();
   return answerText(
@@ -624,7 +627,11 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   );
   const storedNumber=registered.vehicleNumber;
   const matcher=vehicleNumberRegex(storedNumber);
-  const vehicleFilter={$or:[{vehicleNumber:matcher},{vehicle:matcher}],provider:GPS_PROVIDER};
+  const provider=primaryGpsProvider(registered);
+  const vehicleFilter={
+   $or:[{vehicleNumber:matcher},{vehicle:matcher}],
+   provider:provider||{$in:GPS_PROVIDERS}
+  };
   const filter={...vehicleFilter,gpsTime:{$gte:start,$lte:end}};
   const [records,total]=await Promise.all([
    models.VehicleLocationHistory.find(filter).sort({gpsTime:1}).limit(20).lean(),
@@ -663,7 +670,7 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   );
   const filter={
    $or:[{vehicleNumber:{$in:vehicleNumbers}},{vehicle:{$in:vehicleNumbers}}],
-   provider:GPS_PROVIDER,
+   provider:{$in:GPS_PROVIDERS},
    gpsTime:{$gte:start,$lte:end}
   };
   const [records,total]=await Promise.all([
@@ -786,8 +793,8 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
    'plantNotFound',{availablePlants:plants.map(item=>item.name),suggestions:plantSuggestions(plants,language)},language
   );
   return answerText(
-   localized(language,`${plant.name}: ${plant.address||'Address not recorded'}. Radius: ${plant.radius} m.`,`प्लांट: ${plant.name}। पता: ${plant.address||'दर्ज नहीं'}। रेडियस: ${plant.radius} मीटर।`),
-   'plantDetails',{plantName:plant.name,address:plant.address||null,radius:plant.radius,lat:plant.lat,lng:plant.lng},language
+   localized(language,`${plant.name}: ${plant.address||'Address not recorded'}. Radius: ${getPlantRadiusMeters(plant)} m.`,`प्लांट: ${plant.name}। पता: ${plant.address||'दर्ज नहीं'}। रेडियस: ${getPlantRadiusMeters(plant)} मीटर।`),
+   'plantDetails',{plantName:plant.name,address:plant.address||null,radius:getPlantRadiusMeters(plant),lat:plant.lat,lng:plant.lng},language
   );
  }
 
@@ -847,7 +854,7 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
       {vehicleNumber:vehicleNumberRegex(vehicle.vehicleNumber)},
       {vehicle:vehicleNumberRegex(vehicle.vehicleNumber)}
      ]},
-     {provider:GPS_PROVIDER},
+     {provider:{$in:GPS_PROVIDERS}},
      {gpsTime:{$gte:cutoff,$lte:now}}
     ]
    }).sort({gpsTime:-1}).limit(1).lean();
@@ -873,7 +880,8 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
     :localized(language,'Live GPS data for this vehicle is not available, and no last-known record was found in the permitted 45-day range.','इस वाहन का लाइव GPS डेटा उपलब्ध नहीं है और अनुमत 45 दिनों में पिछला रिकॉर्ड नहीं मिला।');
    return answerText(text,'vehicleMissing',{
     vehicleNumber,location,speed:record?.speed??'N/A',ignition:record?.ignition??'N/A',
-    gpsTime,provider:record?.provider||liveRecord?.provider||(hasGpsConfiguration(vehicle)?GPS_PROVIDER:'No GPS provider'),
+    gpsTime,provider:record?.provider||liveRecord?.provider||
+     (hasGpsConfiguration(vehicle)?primaryGpsProvider(vehicle)||GPS_PROVIDER:'No GPS provider'),
     addressIsCurrent:Boolean(resolvedRecord?.addressIsCurrent),
     plantName:'Availability not confirmed',nearestPlantName:stay?.plant?.name||null,
     lastUpdate:resolvedRecord?.syncedAt||resolvedRecord?.updatedAt||null,

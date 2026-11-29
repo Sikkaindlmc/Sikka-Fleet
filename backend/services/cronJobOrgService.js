@@ -1,6 +1,7 @@
 'use strict';
 
 const axios = require('axios');
+const { getCronJobOrgConfig } = require('../config/env');
 
 const CACHE_TTL_MS = 60 * 1000;
 const REQUEST_TIMEOUT_MS = 15 * 1000;
@@ -16,15 +17,22 @@ class CronJobOrgError extends Error {
 }
 
 function getConfiguration() {
-  const apiKey = String(process.env.CRONJOB_API_KEY || '').trim();
-  const apiBase = String(process.env.CRONJOB_API_BASE || 'https://api.cron-job.org')
-    .trim()
-    .replace(/\/+$/, '');
-  const jobId = String(process.env.CRONJOB_JOB_ID || '').trim();
+  const { apiKey, apiBase: configuredApiBase, jobId } = getCronJobOrgConfig();
+  const apiBase = configuredApiBase.replace(/\/+$/, '');
 
   if (!apiKey) throw new CronJobOrgError('CRONJOB_API_KEY is not configured', 503);
+  if (!apiBase) throw new CronJobOrgError('CRONJOB_API_BASE is not configured', 503);
   if (!jobId || !/^\d+$/.test(jobId)) {
     throw new CronJobOrgError('CRONJOB_JOB_ID is missing or invalid', 503);
+  }
+  let parsedBase;
+  try {
+    parsedBase = new URL(apiBase);
+  } catch {
+    throw new CronJobOrgError('CRONJOB_API_BASE is invalid', 503);
+  }
+  if (!['https:', 'http:'].includes(parsedBase.protocol) || parsedBase.username || parsedBase.password) {
+    throw new CronJobOrgError('CRONJOB_API_BASE must be an HTTP(S) URL without embedded credentials', 503);
   }
 
   return { apiKey, apiBase, jobId };
@@ -76,13 +84,18 @@ function jobPath() {
   return `/jobs/${encodeURIComponent(jobId)}`;
 }
 
+function cacheKey(path) {
+  const { apiBase } = getConfiguration();
+  return `${apiBase}${path}`;
+}
+
 function invalidateCache() {
   responseCache.clear();
 }
 
 async function getJob() {
   const path = jobPath();
-  return getCached(`GET:${path}`, async () => {
+  return getCached(`GET:${cacheKey(path)}`, async () => {
     const response = await request('GET', path);
     if (!response.data || !response.data.jobDetails) {
       throw new CronJobOrgError('cron-job.org returned an invalid job response', 502);
@@ -94,7 +107,7 @@ async function getJob() {
 async function getHistory(limit = 10) {
   const count = Math.max(1, Math.min(50, Math.floor(Number(limit) || 10)));
   const path = `${jobPath()}/history?limit=${count}`;
-  return getCached(`GET:${path}`, async () => {
+  return getCached(`GET:${cacheKey(path)}`, async () => {
     const response = await request('GET', path);
     if (!response.data || !Array.isArray(response.data.history)) {
       throw new CronJobOrgError('cron-job.org returned an invalid history response', 502);
@@ -150,5 +163,6 @@ module.exports = {
   getHistory,
   setEnabled,
   setIntervalMinutes,
-  runHealthCheck
+  runHealthCheck,
+  invalidateCache
 };
