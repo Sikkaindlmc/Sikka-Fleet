@@ -335,7 +335,7 @@ function Dashboard(){
  const canSync=canManage||canEdit(user,'gpsTrack');
  const canTrack=canView(user,'gpsTrack');
  const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [countdown,setCountdown]=useState('--:--:--');const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
- const loadInFlight=useRef(false);const refreshQueued=useRef(false);const syncInFlight=useRef(false);const previousSyncAt=useRef(null);
+ const loadInFlight=useRef(false);const refreshQueued=useRef(false);const syncInFlight=useRef(false);const previousSyncStatus=useRef(null);
  const transitLocationBatch=useLocationBatch(transitModal,data?.transit?.rows||[]);
  const loadSyncStatus=async()=>{
   try{
@@ -343,11 +343,14 @@ function Dashboard(){
    const nextStatus=isRecordResponse(responseData)
     ?{...responseData,serverClockOffsetMs:getServerClockOffset(responseData.serverTime)}
     :null;
-   const previous=previousSyncAt.current;
-   previousSyncAt.current=nextStatus?.lastSyncAt||null;
+   const previous=previousSyncStatus.current;
+   previousSyncStatus.current=nextStatus;
    setSyncStatus(nextStatus);
-   if(previous&&nextStatus?.lastSyncAt&&new Date(nextStatus.lastSyncAt)>new Date(previous))void load(true);
-  }catch{setSyncStatus(null)}
+   const finished=previous?.isSyncing&&!nextStatus?.isSyncing;
+   const newSyncRecord=previous?.lastSyncAt&&nextStatus?.lastSyncAt&&
+    new Date(nextStatus.lastSyncAt)>new Date(previous.lastSyncAt);
+   if(finished||newSyncRecord)void load(true);
+  }catch(error){console.error('[dashboard] GPS sync status unavailable',error)}
  };
  const load=async(silent=false)=>{
   if(loadInFlight.current){if(silent)refreshQueued.current=true;return}
@@ -378,12 +381,19 @@ function Dashboard(){
   return()=>{window.clearInterval(interval);document.removeEventListener('visibilitychange',refresh)};
  },[]);
  useEffect(()=>{
-  if(!syncStatus?.nextSyncAt){setCountdown('--:--:--');return}
-  const tick=()=>setCountdown(formatCountdown(syncStatus.nextSyncAt,syncStatus.serverClockOffsetMs));
+  const lastSuccessfulAt=Date.parse(syncStatus?.lastSuccessfulSyncAt||'');
+  if(!Number.isFinite(lastSuccessfulAt)){setCountdown('--:--:--');return}
+  const nextSyncAt=new Date(lastSuccessfulAt+30*60*1000);
+  const tick=()=>{
+   const offset=Number.isFinite(syncStatus.serverClockOffsetMs)?syncStatus.serverClockOffsetMs:0;
+   setCountdown(nextSyncAt.getTime()-Date.now()-offset<=0
+    ?'Sync due, waiting for update'
+    :formatCountdown(nextSyncAt,offset));
+  };
   tick();
   const interval=setInterval(tick,1000);
   return()=>clearInterval(interval);
- },[syncStatus?.nextSyncAt,syncStatus?.serverClockOffsetMs]);
+ },[syncStatus?.lastSuccessfulSyncAt,syncStatus?.serverClockOffsetMs]);
  const sync=async()=>{
   if(syncInFlight.current)return;
   if(syncStatus?.isSyncing){
@@ -410,6 +420,8 @@ function Dashboard(){
   }
  };
  const isSyncing=Boolean(syncStatus?.isSyncing);
+ const lastSuccessfulAt=Date.parse(syncStatus?.lastSuccessfulSyncAt||'');
+ const nextSyncAt=Number.isFinite(lastSuccessfulAt)?new Date(lastSuccessfulAt+30*60*1000):null;
  const openPlan=(vehicle,existingPlan=null)=>{
   setPlanModal({...vehicle,planId:existingPlan?._id||null});
   setPlan({
@@ -452,11 +464,11 @@ function Dashboard(){
    <div className="dashboard-title"><p className="eyebrow">Fleet operations</p><h1>Dashboard</h1></div>
    <div className="dashboard-sync-grid">
     <article className="dashboard-info-card dashboard-next-sync">
-     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{syncStatus?.nextSyncAt?`Expected at ${fmtIst(syncStatus.nextSyncAt)} IST`:'No scheduled sync recorded'}</p></div>
+     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{nextSyncAt?`Expected at ${fmtIst(nextSyncAt)} IST`:'No scheduled sync recorded'}</p></div>
      <Timer aria-hidden="true"/>
     </article>
     <article className="dashboard-info-card dashboard-sync-state">
-     <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':gpsSyncStatusLabel(syncStatus)}</strong><p>{syncStatus?.lastSyncStatus==='Token error'?syncStatus.lastError||'Check the WheelsEye API token.':'Last result from saved sync records'}</p></div>
+     <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?.syncDelayed?'Delayed':gpsSyncStatusLabel(syncStatus)}</strong><p>{syncStatus?.lastSyncStatus==='Token error'?syncStatus.lastError||'Check the WheelsEye API token.':'Last result from saved sync records'}</p></div>
      <Navigation aria-hidden="true"/>
     </article>
     {canSync&&<AnimatedButton variant="blue" className="dashboard-manual-sync" loading={isSyncing} disabled={isSyncing} onClick={sync} aria-label="GPS Sync">
