@@ -153,8 +153,8 @@ syncLogSchema.index({success:1,finishedAt:-1});
 const cronSyncLogSchema=new mongoose.Schema({
  startedAt:{type:Date,required:true},finishedAt:{type:Date,required:true},
  success:{type:Boolean,required:true},status:{type:String,enum:['success','failed','skipped'],required:true},
- vehiclesSynced:{type:Number,default:0},durationMs:{type:Number,required:true},
- errorMessage:{type:String,default:''}
+ vehiclesFetched:{type:Number,default:0},vehiclesSynced:{type:Number,default:0},
+ durationMs:{type:Number,required:true},errorMessage:{type:String,default:''},errorStack:{type:String,default:''}
 },{timestamps:true,collection:'syncLogs'});
 cronSyncLogSchema.index({startedAt:-1});
 const gpsSyncConfigurationSchema=new mongoose.Schema({
@@ -172,15 +172,15 @@ const gpsSyncLockSchema=new mongoose.Schema({
  owner:{type:String,required:true},
  type:{type:String,enum:['auto','manual']},
  lockUntil:{type:Date,required:true},
- acquiredAt:{type:Date,required:true}
+ startedAt:{type:Date,required:true},acquiredAt:{type:Date}
 },{timestamps:true});
 const syncStatusSchema=new mongoose.Schema({
  key:{type:String,required:true,unique:true},
- lastSyncAt:Date,lastSyncType:{type:String,enum:['AUTO','MANUAL']},
- lastSyncStatus:{type:String,enum:['Successful','Failed']},
+ lastSyncAt:Date,lastAttemptAt:Date,lastSuccessfulSyncAt:Date,lastSyncType:{type:String,enum:['AUTO','MANUAL']},
+ lastSyncStatus:{type:String,enum:['Successful','Failed','Token error']},
  lastError:{type:String,default:''},lastAutoSyncAt:Date,
  isSyncing:{type:Boolean,default:false},syncStartedAt:Date,
- lastRunAt:Date,lastStatus:{type:String,enum:['running','success','failed','skipped']},
+ lastRunAt:Date,lastStatus:{type:String,enum:['running','success','failed','skipped','token_error']},
  lastErrorMessage:{type:String,default:''},syncedCount:{type:Number,default:0},
  skippedCount:{type:Number,default:0},errorCount:{type:Number,default:0},
  triggerSource:{type:String}

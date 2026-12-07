@@ -3,12 +3,30 @@ const assert=require('node:assert/strict');
 const {
  GPS_SYNC_INTERVAL_MS,GPS_SYNC_RETRY_MS,GPS_SYNC_HEARTBEAT_MS,
  GPS_SYNC_EXTERNAL_HEARTBEAT_MAX_AGE_MS,isGpsSchedulerHealthy,isGpsSchedulerSecretValid,
+ isLastSuccessfulSyncRecent,shouldSelfHealSync,isGpsSyncDelayed,
  getNextScheduledSyncAt,getNextAutoSyncAt,getNextGpsExecutionAt,getGpsRetryAt
 }=require('../services/gpsSyncSchedule');
 
 test('a failed GPS sync is retryable exactly five minutes later',()=>{
  const now=new Date('2026-11-25T05:30:00.000Z');
  assert.equal(getGpsRetryAt(now).getTime()-now.getTime(),GPS_SYNC_RETRY_MS);
+});
+
+test('duplicate triggers skip within 25 minutes of a successful sync',()=>{
+ const now=new Date('2026-11-25T05:30:00.000Z');
+ assert.equal(isLastSuccessfulSyncRecent(new Date(now.getTime()-25*60*1000+1),now),true);
+ assert.equal(isLastSuccessfulSyncRecent(new Date(now.getTime()-25*60*1000),now),false);
+ assert.equal(isLastSuccessfulSyncRecent(null,now),false);
+});
+
+test('self-healing and delayed states use persisted successful-sync time',()=>{
+ const now=new Date('2026-11-25T05:30:00.000Z');
+ assert.equal(shouldSelfHealSync(new Date(now.getTime()-35*60*1000),now),false);
+ assert.equal(shouldSelfHealSync(new Date(now.getTime()-35*60*1000-1),now),true);
+ assert.equal(shouldSelfHealSync(null,now),true);
+ assert.equal(isGpsSyncDelayed(new Date(now.getTime()-45*60*1000),now),false);
+ assert.equal(isGpsSyncDelayed(new Date(now.getTime()-45*60*1000-1),now),true);
+ assert.equal(isGpsSyncDelayed(null,now),true);
 });
 
 test('scheduler health requires a recent persisted heartbeat and running status',()=>{

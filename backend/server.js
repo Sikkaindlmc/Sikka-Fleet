@@ -74,9 +74,8 @@ const {backfillPlanActors}=require('./services/planActorBackfill');
 const {getActivePlanExpiryFilter,setPlanExpiryAfterPlantExit}=require('./services/planExpiry');
 const {getPlantRadiusMeters}=require('./services/plantGeofence');
 const {
- GPS_SYNC_INTERVAL_MS,GPS_SYNC_RETRY_MS,GPS_SYNC_HEARTBEAT_MS,
- isGpsSchedulerHealthy,isGpsSchedulerSecretValid,
- getNextAutoSyncAt,getNextScheduledSyncAt,getNextGpsExecutionAt,
+ GPS_SYNC_INTERVAL_MS,isGpsSchedulerSecretValid,getNextScheduledSyncAt,
+ isLastSuccessfulSyncRecent,shouldSelfHealSync,isGpsSyncDelayed,
  isGpsSyncStale,getGpsRetryAt
 }=require('./services/gpsSyncSchedule');
 const {
@@ -111,51 +110,143 @@ app.get('/',(_req,res)=>res.json({ok:true,service:'Sikka Fleet API'}));
 app.get('/api/health',(_req,res)=>res.json({ok:true}));
 const cronSyncHandler=async(req,res)=>{
  const configuredSecret=getCronSecret();
- if(configuredSecret.length<32)return res.status(503).json({error:'CRON_SECRET must be configured to trigger GPS sync'});
+ if(configuredSecret.length<32)return res.status(401).json({error:'Unauthorized'});
  const match=String(req.get('authorization')||'').match(/^Bearer\s+(.+)$/i);
  const candidate=match?.[1]||req.get('x-cron-secret')||'';
  if(!isGpsSchedulerSecretValid(candidate,configuredSecret)){
   return res.status(401).json({error:'Unauthorized'});
  }
- const startedAt=new Date();
- try{
-  await ensureInitialized();
-  const requestedSource=String(req.get('x-sync-source')||'').trim().toLowerCase();
-  const triggerSource=['cron-job.org','github-actions'].includes(requestedSource)
-   ?requestedSource:'external-scheduler';
-  const result=await runSync('AUTO',{triggerSource});
-  const durationMs=Date.now()-startedAt.getTime();
-  const skipped=!result.started;
-  const success=skipped||Boolean(result.success);
-  const synced=Number(result.totalVehiclesSynced)||0;
-  await M.CronSyncLog.create({
-   startedAt,finishedAt:new Date(),success,status:skipped?'skipped':success?'success':'failed',
-   vehiclesSynced:synced,durationMs,
-   errorMessage:skipped?'Sync already running':success?'':String(result.error||result.message||'GPS sync failed')
-  });
-  if(!success)return res.status(500).json({
-   ok:false,synced,durationMs,error:'GPS synchronization did not complete'
-  });
-  return res.status(200).json({
-   ok:true,synced,durationMs,...(skipped?{skipped:'already running'}:{})
-  });
- }catch(error){
-  const durationMs=Date.now()-startedAt.getTime();
-  const message=String(error.message||'GPS sync failed');
+ const requestedAt=new Date();
+ const requestedSource=String(req.get('x-sync-source')||'').trim().toLowerCase();
+ const triggerSource=['cron-job.org','github-actions'].includes(requestedSource)
+  ?requestedSource:'external-scheduler';
+ let resolveResponseStatus;
+ const responseStatus=new Promise(resolve=>{resolveResponseStatus=resolve});
+ const task=(async()=>{
   try{
-   await M.CronSyncLog.create({
-    startedAt,finishedAt:new Date(),success:false,status:'failed',
-    vehiclesSynced:0,durationMs,errorMessage:message
+   await ensureInitialized();
+   const latestSuccess=await M.SyncLog.findOne({success:true,finishedAt:{$exists:true}})
+    .sort({finishedAt:-1}).select('finishedAt').lean();
+   if(isLastSuccessfulSyncRecent(latestSuccess?.finishedAt)){
+    await logCronSyncSkip(requestedAt,'recently synced');
+    console.info('[gps-sync] Cron sync skipped: recently synced',{lastSuccessfulSyncAt:latestSuccess.finishedAt});
+    resolveResponseStatus('recently synced');
+    return;
+   }
+   const startedAt=new Date();
+   const result=await runSync('AUTO',{
+    triggerSource,onStarted:()=>resolveResponseStatus('started')
    });
-  }catch(logError){
-   console.error('[gps-sync] Could not save cron request log',{message:logError.message});
+   if(!result.started){
+    resolveResponseStatus('already running');
+    await logCronSyncSkip(requestedAt,'already running');
+    console.info('[gps-sync] Cron sync skipped: already running',{reason:result.reason});
+    return;
+   }
+   const finishedAt=new Date();
+   const durationMs=finishedAt.getTime()-startedAt.getTime();
+   const vehiclesFetched=Number(result.result?.Wheelseye?.returnedVehicles)||0;
+   const vehiclesSynced=Number(result.totalVehiclesSynced)||0;
+   const success=Boolean(result.success);
+   const errorMessage=success?'':String(result.error||result.message||'GPS sync failed');
+   const errorStack=success?'':Object.values(result.result||{})
+    .flatMap(providerResult=>Array.isArray(providerResult?.errors)?providerResult.errors:[])
+    .find(error=>error.stack)?.stack||'';
+   await M.CronSyncLog.create({
+    startedAt,finishedAt,success,status:success?'success':'failed',
+    vehiclesFetched,vehiclesSynced,durationMs,errorMessage,errorStack
+   });
+   const logFields={
+    startedAt:startedAt.toISOString(),finishedAt:finishedAt.toISOString(),durationMs,
+    vehiclesFetched,vehiclesSynced,status:success?'success':'failed',
+    ...(errorMessage?{error:errorMessage,stack:errorStack||'No stack available'}:{})
+   };
+   if(success)console.info('[gps-sync] Cron sync finished',logFields);
+   else console.error('[gps-sync] Cron sync failed',logFields);
+  }catch(error){
+   resolveResponseStatus('started');
+   const finishedAt=new Date();
+   const durationMs=finishedAt.getTime()-requestedAt.getTime();
+   const message=String(error.message||error);
+   console.error('[gps-sync] Cron sync failed',{
+    startedAt:requestedAt.toISOString(),finishedAt:finishedAt.toISOString(),durationMs,
+    vehiclesFetched:0,vehiclesSynced:0,error:message,stack:error.stack||'No stack available'
+   });
+   try{
+    await M.CronSyncLog.create({
+     startedAt:requestedAt,finishedAt,success:false,status:'failed',
+     vehiclesFetched:0,vehiclesSynced:0,durationMs,errorMessage:message,
+     errorStack:error.stack||''
+    });
+   }catch(logError){
+    console.error('[gps-sync] Could not save cron failure log',{
+     message:logError.message,stack:logError.stack
+    });
+   }
   }
-  console.error('[gps-sync] Cron sync failed',{message});
-  return res.status(500).json({ok:false,synced:0,durationMs,error:'GPS synchronization did not complete'});
- }
+ })();
+ deferBackgroundTask(task,'cron sync');
+ let responseTimer;
+ const status=await Promise.race([
+  responseStatus,
+  new Promise(resolve=>{
+   responseTimer=setTimeout(()=>resolve('started'),2000);
+  })
+ ]);
+ clearTimeout(responseTimer);
+ return res.status(200).json({status});
 };
 app.get('/api/sync/cron',cronSyncHandler);
 app.use('/uploads',express.static(path.join(__dirname,'uploads')));
+
+async function logCronSyncSkip(at,reason){
+ try{
+  await Promise.all([
+   M.CronSyncLog.create({
+    startedAt:at,finishedAt:new Date(),success:true,status:'skipped',
+    vehiclesFetched:0,vehiclesSynced:0,durationMs:Date.now()-at.getTime(),
+    errorMessage:reason
+   }),
+   M.SyncStatus.updateOne({
+    key:SYNC_STATUS_KEY,isSyncing:{$ne:true}
+   },{$set:{lastAttemptAt:at,lastStatus:'skipped',lastError:''}})
+  ]);
+ }catch(error){
+  console.error('[gps-sync] Could not save skipped cron log',{
+   message:error.message,stack:error.stack
+  });
+ }
+}
+
+function deferBackgroundTask(task,label){
+ try{waitUntil(task)}
+ catch(error){
+  console.error(`[gps-sync] Could not register ${label} with waitUntil`,{
+   message:error.message,stack:error.stack||'No stack available'
+  });
+  task.catch(taskError=>console.error(`[gps-sync] Background ${label} failed`,{
+   message:taskError.message,stack:taskError.stack||'No stack available'
+  }));
+ }
+}
+
+function scheduleSelfHealingSync(status){
+ if(status?.isSyncing||!shouldSelfHealSync(status?.lastSuccessfulSyncAt))return;
+ const task=(async()=>{
+  await ensureInitialized();
+  const result=await runSync('AUTO',{triggerSource:'self-healing'});
+  console.info('[gps-sync] Self-healing sync finished',{
+   started:result.started,success:result.success,
+   totalVehiclesSynced:result.totalVehiclesSynced||0,
+   ...(result.reason?{reason:result.reason}:{})
+  });
+ })().catch(error=>{
+  console.error('[gps-sync] Self-healing sync failed',{
+   message:error.message,stack:error.stack||'No stack available'
+  });
+ });
+ deferBackgroundTask(task,'self-healing sync');
+}
 
 const isCoordinateText=value=>typeof value==='string'&&/^\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*$/.test(value);
 const readableAddress=record=>{
@@ -192,22 +283,68 @@ const addressFields=location=>location?{
  geocodedAt:null,addressDistanceKm:null,geocodingProvider:null,addressLat:null,addressLng:null,
  addressIsCurrent:false
 };
-function queueVehicleAddressLookup(row){
- reverseGeocoding.enqueue(row.lat,row.lng).then(async location=>{
-  const resolved=location?{
-   ...location,addressLat:location.addressLat??row.lat,addressLng:location.addressLng??row.lng,
-   addressIsCurrent:location.addressIsCurrent!==false
-  }:null;
-  const fields=addressFields(resolved);
-  await Promise.all([
-   M.VehicleLiveStatus.updateOne({
-    vehicleNumber:row.vehicleNumber,provider:row.provider,lat:row.lat,lng:row.lng,gpsTime:row.gpsTime
-   },{$set:fields}),
-   M.VehicleLocationHistory.updateOne({
-    vehicleNumber:row.vehicleNumber,gpsTime:row.gpsTime,provider:row.provider
-   },{$set:fields})
-  ]);
- }).catch(error=>console.warn(`Reverse geocoding failed for ${row.vehicleNumber}: ${error.message}`));
+function queueVehicleAddressLookups(rows){
+ if(!rows.length)return;
+ const startedAt=Date.now();
+ const task=(async()=>{
+  const byCoordinate=new Map();
+  for(const row of rows){
+   const key=reverseGeocoding.coordinateKey(row.lat,row.lng);
+   if(!byCoordinate.has(key))byCoordinate.set(key,[]);
+   byCoordinate.get(key).push(row);
+  }
+  const coordinates=[...byCoordinate.entries()];
+  const liveOperations=[],historyOperations=[];
+  for(let offset=0;offset<coordinates.length;offset+=5){
+   const batch=coordinates.slice(offset,offset+5);
+   const batchStartedAt=Date.now();
+   const results=await Promise.all(batch.map(async([key,records])=>{
+    try{return {records,location:await reverseGeocoding.enqueue(records[0].lat,records[0].lng)}}
+    catch(error){
+     console.warn('[gps-sync] Address lookup failed',{
+      coordinates:key,error:error.message,stack:error.stack||'No stack available'
+     });
+     return {records,location:null};
+    }
+   }));
+   console.info('[gps-sync] step completed',{
+    step:'address lookup batch',durationMs:Date.now()-batchStartedAt,
+    batch:Math.floor(offset/5)+1,coordinates:batch.length
+   });
+   for(const {records,location} of results){
+    for(const row of records){
+     const resolved=location?{
+      ...location,addressLat:row.lat,addressLng:row.lng,
+      addressIsCurrent:location.addressIsCurrent!==false
+     }:null;
+     const fields=addressFields(resolved);
+     liveOperations.push({updateOne:{
+      filter:{vehicleNumber:row.vehicleNumber,provider:row.provider,lat:row.lat,lng:row.lng,gpsTime:row.gpsTime},
+      update:{$set:fields}
+     }});
+     historyOperations.push({updateOne:{
+      filter:{vehicleNumber:row.vehicleNumber,gpsTime:row.gpsTime,provider:row.provider},
+      update:{$set:fields}
+     }});
+    }
+   }
+  }
+  if(liveOperations.length){
+   await Promise.all([
+    M.VehicleLiveStatus.bulkWrite(liveOperations,{ordered:false}),
+    M.VehicleLocationHistory.bulkWrite(historyOperations,{ordered:false})
+   ]);
+  }
+  console.info('[gps-sync] step completed',{
+   step:'address lookups and writes',durationMs:Date.now()-startedAt,
+   uniqueCoordinates:coordinates.length,vehicles:rows.length
+  });
+ })().catch(error=>{
+  console.error('[gps-sync] Address lookup batch failed',{
+   durationMs:Date.now()-startedAt,error:error.message,stack:error.stack||'No stack available'
+  });
+ });
+ deferBackgroundTask(task,'address lookups');
 }
 async function resolveStoredVehicleAddress(record){
   if(!record||!reverseGeocoding.validCoordinates(record.lat,record.lng))return record;
@@ -280,15 +417,12 @@ function vehicleLocationPayload(record){
 }
 const GPS_SYNC_LOCK_KEY='gps-sync';
 const GPS_SYNC_CONFIG_KEY='global';
-const GPS_SYNC_LOCK_TTL_MS=90000;
-const GPS_SYNC_LOCK_RENEW_MS=20000;
+const GPS_SYNC_LOCK_TTL_MS=5*60*1000;
 const SYNC_STATUS_KEY='gps-sync';
 const GPS_PROVIDER_DEFAULTS={
  Wheelseye:{credentialsReference:'WHEELSEYE_API_URL,WHEELSEYE_API_TOKEN'},
  FleetX:{credentialsReference:'FLEETX_LOGIN_URL,FLEETX_LIVE_URL,FLEETX_BASIC_AUTH,FLEETX_USERNAME,FLEETX_PASSWORD'}
 };
-let syncing=false,syncScheduler=null;
-
 const ADMIN_USERNAME=String(process.env.ADMIN_USERNAME||'').trim().toLowerCase();
 function isAdminAccount(user){return Boolean(user?.isAdmin||user?.username?.toLowerCase()===ADMIN_USERNAME);}
 function signAccess(user,sessionId){const isAdmin=isAdminAccount(user);return jwt.sign({sub:user._id,perms:normalizePermissions(user.permissions,isAdmin),isAdmin,sid:sessionId},process.env.JWT_SECRET,{expiresIn:'15m'});}
@@ -448,7 +582,13 @@ async function getGpsSyncStatus(now=new Date()){
   M.SyncLog.findOne({type:'auto',success:true}).sort({finishedAt:-1}).lean(),
   M.SyncLog.findOne({type:'manual'}).sort({finishedAt:-1}).lean(),
   M.SyncLog.findOne({type:'auto',finishedAt:{$exists:true}}).sort({finishedAt:-1}).lean(),
-  M.GpsSyncLock.findOne({key:GPS_SYNC_LOCK_KEY,lockUntil:{$gt:now}}).lean(),
+  M.GpsSyncLock.findOne({
+   key:GPS_SYNC_LOCK_KEY,lockUntil:{$gt:now},
+   $or:[
+    {startedAt:{$gt:new Date(now.getTime()-GPS_SYNC_LOCK_TTL_MS)}},
+    {startedAt:{$exists:false},acquiredAt:{$gt:new Date(now.getTime()-GPS_SYNC_LOCK_TTL_MS)}}
+   ]
+  }).lean(),
   M.VehicleLiveStatus.findOne({provider:{$in:GPS_PROVIDERS},syncedAt:{$exists:true}}).sort({syncedAt:-1}).select('syncedAt').lean(),
   M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean(),
   M.SyncStatus.findOne({key:SYNC_STATUS_KEY}).lean()
@@ -458,8 +598,6 @@ async function getGpsSyncStatus(now=new Date()){
  const active=!staleSync&&(
   Boolean(persistedStatus?.isSyncing&&startedAt<=now.getTime())||Boolean(activeLock)
  );
- const schedulerHealthy=isGpsSchedulerHealthy(now,syncConfig);
- const autoSyncActive=schedulerHealthy;
  const lastCycleErrors=Object.entries(lastCycle?.result||{})
   .filter(([provider,entry])=>GPS_PROVIDERS.includes(provider)&&Array.isArray(entry?.errors))
   .flatMap(([provider,entry])=>entry.errors.map(error=>({provider,...error})));
@@ -468,18 +606,20 @@ async function getGpsSyncStatus(now=new Date()){
  const status=active?'Sync In Progress':lastCycle?.status==='Skipped'?'Sync Skipped':lastCycle
   ?lastCycle.success?'Sync Successful':'Sync Failed'
   :autoSyncActive?'Scheduler Active':'Scheduler Inactive';
- const persistedLastSyncStatus=['Successful','Failed'].includes(persistedStatus?.lastSyncStatus)
+ const persistedLastSyncStatus=['Successful','Failed','Token error'].includes(persistedStatus?.lastSyncStatus)
   ?persistedStatus.lastSyncStatus:null;
  return {
   serverTime:now,
-  autoSyncActive,isSyncing:active,status,
-  schedulerStatus:syncConfig?.enabled===false?'disabled':schedulerHealthy?'running':'inactive',
+  autoSyncActive:syncConfig?.enabled!==false,isSyncing:active,status,
+  schedulerStatus:syncConfig?.enabled===false?'disabled':'external',
   schedulerMode:syncConfig?.schedulerMode||null,
   schedulerHeartbeatAt:syncConfig?.schedulerHeartbeatAt||null,
   lastAutoExecutionAt:syncConfig?.lastExecutionAt||lastAutoSync?.finishedAt||null,
-  syncIntervalMinutes:syncConfig?.intervalMinutes||30,
-  nextAutoSyncAt:schedulerHealthy?getNextGpsExecutionAt(now,syncConfig,lastAutoSync):null,
-  lastSuccessfulSyncAt:lastSuccessfulSync?.finishedAt||null,
+  syncIntervalMinutes:30,
+  nextAutoSyncAt:(persistedStatus?.lastSuccessfulSyncAt||lastSuccessfulSync?.finishedAt)
+   ?new Date(new Date(persistedStatus?.lastSuccessfulSyncAt||lastSuccessfulSync.finishedAt).getTime()+GPS_SYNC_INTERVAL_MS)
+   :null,
+  lastSuccessfulSyncAt:persistedStatus?.lastSuccessfulSyncAt||lastSuccessfulSync?.finishedAt||null,
   lastSuccessfulAutoSyncAt:syncConfig?.lastSuccessfulAt||lastSuccessfulAutoSync?.finishedAt||null,
   lastManualSyncAt:lastManualSync?.finishedAt||lastManualSync?.startedAt||null,
   lastSyncAt:persistedStatus?.lastSyncAt||lastCycle?.finishedAt||lastCycle?.startedAt||null,
@@ -494,7 +634,7 @@ async function getGpsSyncStatus(now=new Date()){
   lastSyncTotalVehicles:lastCycle?.totalRegisteredVehicles||0,
   lastSyncSuccessfulVehicles:lastCycle?.successfulVehicles||0,
   lastSyncFailedVehicles:lastCycle?.failedVehicles||0,
-  lastError:lastCycle?.status==='Skipped'?'':failureMessage,
+  lastError:failureMessage,
   totalVehiclesSynced:lastCycle?.result?.totalVehiclesSynced||0,
   failedVehicleCount:lastCycle?.result?.failedVehicleCount||0,
   lastSyncSummary:lastCycle?.result?.syncSummary||null,
@@ -507,18 +647,20 @@ async function getGpsSyncStatus(now=new Date()){
 }
 
 function publicGpsSyncStatus(status,now=new Date()){
- const intervalMs=Math.max(1,Number(status?.syncIntervalMinutes)||30)*60*1000;
+ const intervalMs=GPS_SYNC_INTERVAL_MS;
  const lastSyncAt=status?.lastSyncAt||null;
- const lastAutoSyncAt=status?.lastAutoSyncAt||null;
- const nextSyncAt=status?.nextAutoSyncAt||
-  (lastAutoSyncAt?new Date(new Date(lastAutoSyncAt).getTime()+intervalMs):
-   lastSyncAt?new Date(new Date(lastSyncAt).getTime()+intervalMs):null);
+ const lastSuccessfulSyncAt=status?.lastSuccessfulSyncAt||null;
+ const nextSyncAt=lastSuccessfulSyncAt
+  ?new Date(new Date(lastSuccessfulSyncAt).getTime()+intervalMs):null;
  const summary=status?.lastSyncSummary||{};
  return {
   isSyncing:Boolean(status?.isSyncing),
   lastSyncAt,
   lastSyncStatus:status?.lastSyncStatus||null,
-  lastSuccessfulSyncAt:status?.lastSuccessfulSyncAt||null,
+  lastSuccessfulSyncAt,
+  lastAttemptAt:status?.lastAttemptAt||null,
+  lastError:status?.lastError||'',
+  syncDelayed:isGpsSyncDelayed(lastSuccessfulSyncAt,now),
   lastManualSyncAt:status?.lastManualSyncAt||null,
   totalVehiclesSynced:Number(status?.totalVehiclesSynced)||0,
   failedVehicleCount:Number(status?.failedVehicleCount)||0,
@@ -559,7 +701,7 @@ function publicSyncResponse(result){
 }
 
 async function recoverStaleGpsSyncRuns(now=new Date()){
- const staleBefore=new Date(now.getTime()-10*60*1000);
+ const staleBefore=new Date(now.getTime()-GPS_SYNC_LOCK_TTL_MS);
  const recoveryMessage='GPS sync run timed out; stale run recovered';
  await Promise.all([
   M.GpsSyncRun.updateMany({
@@ -580,8 +722,13 @@ async function acquireGpsSyncLock(owner,now,type){
  try{
   const lock=await M.GpsSyncLock.findOneAndUpdate({
    key:GPS_SYNC_LOCK_KEY,
-   $or:[{lockUntil:{$lte:now}},{lockUntil:{$exists:false}}]
-  },{$set:{owner,type,acquiredAt:now,lockUntil:new Date(now.getTime()+GPS_SYNC_LOCK_TTL_MS)}},
+   $or:[
+    {lockUntil:{$lte:now}},
+    {lockUntil:{$exists:false}},
+    {startedAt:{$lte:new Date(now.getTime()-GPS_SYNC_LOCK_TTL_MS)}},
+    {startedAt:{$exists:false},acquiredAt:{$lte:new Date(now.getTime()-GPS_SYNC_LOCK_TTL_MS)}}
+   ]
+  },{$set:{owner,type,startedAt:now,acquiredAt:now,lockUntil:new Date(now.getTime()+GPS_SYNC_LOCK_TTL_MS)}},
   {upsert:true,returnDocument:'after'});
   return lock?.owner===owner;
  }catch(error){
@@ -600,7 +747,8 @@ async function logSkippedSync(type,reason,at=new Date(),triggerSource='internal-
   M.GpsSyncRun.create({
    startedAt:at,finishedAt,status:'skipped',lastError:reason,
    syncedCount:0,skippedCount:1,errorCount:0,triggerSource
-  })
+  }),
+  M.SyncStatus.updateOne({key:SYNC_STATUS_KEY},{$set:{lastAttemptAt:at}})
  ]);
  return {started:false,reason,finishedAt};
 }
@@ -612,17 +760,8 @@ async function runSync(type='manual',options={}){
  const triggerSource=String(options.triggerSource||(
   normalizedType==='auto'?'internal-scheduler':'manual'
  )).trim();
- const isRetry=options.retry===true;
- if(syncing){
-  const activeStatus=await M.SyncStatus.findOne({key:SYNC_STATUS_KEY}).lean();
-  if(activeStatus?.isSyncing&&isGpsSyncStale(activeStatus.syncStartedAt,attemptedAt)){
-   syncing=false;
-  }
- }
- if(syncing)return logSkippedSync(normalizedType,'Sync already running',attemptedAt,triggerSource);
- syncing=true;
  const owner=crypto.randomUUID();
- let lockAcquired=false,statusAcquired=false,lockLost=false,heartbeat=null;
+ let lockAcquired=false,statusAcquired=false;
  let runRecord=null;
  let cycleStartedAt=attemptedAt,cycleFinishedAt=null,cycleSucceeded=false;
  let cycleFailureMessage='';
@@ -648,7 +787,8 @@ async function runSync(type='manual',options={}){
     key:GPS_SYNC_LOCK_KEY,
     $or:[
      {lockUntil:{$lte:attemptedAt}},
-     {acquiredAt:{$lte:new Date(attemptedAt.getTime()-10*60*1000)}}
+     {startedAt:{$lte:new Date(attemptedAt.getTime()-GPS_SYNC_LOCK_TTL_MS)}},
+     {startedAt:{$exists:false},acquiredAt:{$lte:new Date(attemptedAt.getTime()-GPS_SYNC_LOCK_TTL_MS)}}
     ]
    });
    console.error('[gps-sync] Stale sync lock cleared',{startedAt:existingStatus.syncStartedAt});
@@ -657,9 +797,12 @@ async function runSync(type='manual',options={}){
    key:SYNC_STATUS_KEY,
    $or:[
     {isSyncing:{$ne:true}},
-    {syncStartedAt:{$lte:new Date(attemptedAt.getTime()-10*60*1000)}}
+    {syncStartedAt:{$lte:new Date(attemptedAt.getTime()-GPS_SYNC_LOCK_TTL_MS)}}
    ]
-  },{$set:{isSyncing:true,syncStartedAt:attemptedAt,lastSyncType:statusType,lastError:''}},
+  },{$set:{
+   isSyncing:true,syncStartedAt:attemptedAt,lastAttemptAt:attemptedAt,
+   lastSyncType:statusType,lastError:''
+  }},
   {returnDocument:'after'});
   if(!statusLock)return await logSkippedSync(normalizedType,'Sync already running',attemptedAt,triggerSource);
   statusAcquired=true;
@@ -667,8 +810,12 @@ async function runSync(type='manual',options={}){
   if(!lockAcquired){
    await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY,syncStartedAt:attemptedAt},{$set:{isSyncing:false}});
    statusAcquired=false;
-  return await logSkippedSync(normalizedType,'Another backend instance is running GPS sync',attemptedAt,triggerSource);
+   return await logSkippedSync(normalizedType,'Another backend instance is running GPS sync',attemptedAt,triggerSource);
   }
+  if(typeof options.onStarted==='function')options.onStarted();
+  console.info('[gps-sync] Cron sync started',{
+   startedAt:attemptedAt.toISOString(),triggerSource
+  });
   await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY,syncStartedAt:attemptedAt},{$set:{
   lastRunAt:attemptedAt,lastStatus:'running',lastErrorMessage:'',syncedCount:0,
   skippedCount:0,errorCount:0,triggerSource
@@ -677,32 +824,9 @@ async function runSync(type='manual',options={}){
   startedAt:attemptedAt,status:'running',lastError:'',syncedCount:0,
   skippedCount:0,errorCount:0,triggerSource
   });
-  heartbeat=setInterval(async()=>{
-   try{
-    const update=await M.GpsSyncLock.updateOne({key:GPS_SYNC_LOCK_KEY,owner},{
-     $set:{lockUntil:new Date(Date.now()+GPS_SYNC_LOCK_TTL_MS)}
-    });
-    if(update.matchedCount===0){
-     lockLost=true;
-     clearInterval(heartbeat);
-     console.error('[GPS sync] Distributed lock lease was lost',{owner,type:normalizedType});
-    }
-   }catch(error){
-    console.error('[GPS sync] Could not renew distributed lock lease',{
-     owner,type:normalizedType,message:error.message,stack:error.stack
-    });
-   }
-  },GPS_SYNC_LOCK_RENEW_MS);
-  heartbeat.unref?.();
   const startedAt=new Date();
   cycleStartedAt=startedAt;
-  if(normalizedType==='auto'){
-   const schedulerUpdate={
-    lastExecutionAt:startedAt,schedulerStatus:'running',schedulerHeartbeatAt:startedAt,
-    ...(isRetry?{nextRetryAt:null}:{nextExecutionAt:getNextScheduledSyncAt(startedAt),nextRetryAt:null,retryAttempts:0})
-   };
-   await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:schedulerUpdate},{upsert:true});
-  }
+  const registryReadStartedAt=Date.now();
   let registryRows=await M.Vehicle.find({})
    .select('vehicleNumber normalizedVehicleNumber gpsLink gpsProviders status updatedAt createdAt').lean();
   let registryVehicles=uniqueRegistryVehicles(registryRows);
@@ -710,6 +834,10 @@ async function runSync(type='manual',options={}){
   registeredVehicleCount=activeVehicles.length;
   const savedProviderSettings=await M.GpsSetting.find({provider:{$in:GPS_PROVIDERS}}).lean();
   const providerSettingsByName=new Map(savedProviderSettings.map(setting=>[setting.provider,setting]));
+  console.info('[gps-sync] step completed',{
+   step:'registry and provider settings reads',durationMs:Date.now()-registryReadStartedAt,
+   registeredVehicles:activeVehicles.length
+  });
   const synchronizedRegisteredNumbers=new Set();
   const synchronizedNumbersByProvider=new Map();
   const result={};
@@ -730,7 +858,22 @@ async function runSync(type='manual',options={}){
    }
    const settings=providerSettingsByName.get(provider.name);
    if(settings?.enabled===false)return {skipped:true};
-   return {response:await retryProviderRequest(provider.name,()=>provider.fetch())};
+   const stepStartedAt=Date.now();
+   try{
+    const response=provider.name==='Wheelseye'
+     ?await provider.fetch()
+     :await retryProviderRequest(provider.name,()=>provider.fetch());
+    console.info('[gps-sync] step completed',{
+     step:`${provider.name} fetch`,durationMs:Date.now()-stepStartedAt
+    });
+    return {response};
+   }catch(error){
+    console.error('[gps-sync] step failed',{
+     step:`${provider.name} fetch`,durationMs:Date.now()-stepStartedAt,
+     error:error.message,stack:error.stack||'No stack available'
+    });
+    throw error;
+   }
   }));
   const providerResponsesByName=new Map(providers.map((provider,index)=>{
    const settled=providerSettlements[index];
@@ -738,6 +881,7 @@ async function runSync(type='manual',options={}){
     ?settled.value
     :{error:settled.reason}];
   }));
+  const registryRefreshStartedAt=Date.now();
   registryRows=await M.Vehicle.find({})
    .select('vehicleNumber normalizedVehicleNumber gpsLink gpsProviders status updatedAt createdAt').lean();
   registryVehicles=uniqueRegistryVehicles(registryRows);
@@ -748,8 +892,14 @@ async function runSync(type='manual',options={}){
    if(number)activeRegistryNumbers.add(number);
   }
   registeredVehicleCount=activeRegistryNumbers.size;
+  console.info('[gps-sync] step completed',{
+   step:'registry refresh',durationMs:Date.now()-registryRefreshStartedAt,
+   registeredVehicles:activeRegistryNumbers.size
+  });
   for(const p of providers){
-   if(lockLost)throw new Error('GPS sync stopped after losing the distributed lock');
+   if(Date.now()-attemptedAt.getTime()>GPS_SYNC_LOCK_TTL_MS){
+    throw new Error('GPS sync exceeded the 5-minute lock lifetime');
+   }
    const providerSettings=providerSettingsByName.get(p.name);
    const registered=activeVehicles.filter(vehicle=>vehicleHasProvider(vehicle,p.name));
    const vehiclesByNumber=new Map(registered.map(vehicle=>[normalizeNumber(vehicle.vehicleNumber),vehicle]));
@@ -759,6 +909,20 @@ async function runSync(type='manual',options={}){
    synchronizedNumbersByProvider.set(p.name,providerSynchronizedNumbers);
    const eligibleRegistryNumbers=new Set(registeredNumbers);
    eligibleRegistryNumbersByProvider.set(p.name,eligibleRegistryNumbers);
+   const liveReadStartedAt=Date.now();
+   const existingLiveRows=registeredNumbers.length
+    ?await M.VehicleLiveStatus.find({
+     vehicleNumber:{$in:registeredNumbers.map(vehicleNumberRegex)}
+    }).lean()
+    :[];
+   const existingLiveByNumber=new Map(existingLiveRows.map(record=>[
+    normalizeNumber(record.normalizedVehicleNumber||record.vehicleNumber),record
+   ]));
+   console.info('[gps-sync] step completed',{
+    step:`${p.name} existing GPS read`,durationMs:Date.now()-liveReadStartedAt,
+    vehicles:existingLiveRows.length
+   });
+   const liveOperations=[],historyOperations=[],addressLookupRows=[];
    const errorDetails=[];
    let receivedActiveCount=0,syncedActiveCount=0,unavailableActiveCount=registered.length;
    let inactiveSkippedCount=0,unregisteredIgnoredCount=0;
@@ -854,15 +1018,12 @@ async function runSync(type='manual',options={}){
      records:partition.eligibleRecords,vehiclesByNumber,providerName:p.name,
      isLinked:vehicle=>vehicleHasProvider(vehicle,p.name),
      persistRecord:async(row,vehicle)=>{
-      if(lockLost)throw new Error('GPS sync stopped after losing the distributed lock');
-     const existing=await M.VehicleLiveStatus.findOne({
-      vehicleNumber:vehicleNumberRegex(row.vehicleNumber)
-     }).select('_id').lean();
-     const previous=existing?await M.VehicleLiveStatus.findOne({
-      _id:existing._id,provider:p.name
-     }).lean():null;
-     const current=await M.Vehicle.findById(vehicle._id)
-      .select('vehicleNumber status gpsLink gpsProviders').lean();
+      if(Date.now()-attemptedAt.getTime()>GPS_SYNC_LOCK_TTL_MS){
+       throw new Error('GPS sync exceeded the 5-minute lock lifetime');
+      }
+     const existing=existingLiveByNumber.get(row.vehicleNumber)||null;
+     const previous=existing?.provider===p.name?existing:null;
+     const current=vehicle;
      const currentNumber=normalizeNumber(current?.vehicleNumber);
      if(!current){
       providerActiveNumbers.delete(row.vehicleNumber);
@@ -908,38 +1069,60 @@ async function runSync(type='manual',options={}){
       errorDetails.push({message:'Newer stored GPS data was kept'});
       throw new Error('Newer stored GPS data was kept');
      }
+     const coordinatesChanged=!previous||
+      Number(previous.lat)!==Number(row.lat)||Number(previous.lng)!==Number(row.lng);
      const syncedAt=new Date();
-     const providerLocation={
-      ...(row.providerFields||{}),
-      readableLocation:row.providerAddress||null,
-      provider:'Provider',addressLat:row.lat,addressLng:row.lng,
-      addressIsCurrent:Boolean(row.providerAddress)
-     };
+     const providerLocation=coordinatesChanged?{
+       ...(row.providerFields||{}),
+       readableLocation:row.providerAddress||null,
+       provider:'Provider',addressLat:row.lat,addressLng:row.lng,
+       addressIsCurrent:Boolean(row.providerAddress)
+      }:previous;
      const doc={...row,...addressFields(providerLocation),
       normalizedVehicleNumber:row.vehicleNumber,unregistered:false,stale:false,
       lastGoodTime:row.gpsTime,syncedAt};
      delete doc.providerAddress;
      delete doc.providerFields;
-     await M.VehicleLiveStatus.findOneAndUpdate(
-      existing?{_id:existing._id}:{normalizedVehicleNumber:row.vehicleNumber},
-      {$set:doc},{upsert:!existing,returnDocument:'after'}
-     );
-     await M.VehicleLocationHistory.updateOne(
-      {vehicleNumber:row.vehicleNumber,gpsTime:row.gpsTime,provider:row.provider},
-      {$setOnInsert:{vehicle:row.vehicleNumber,vehicleNumber:row.vehicleNumber,lat:row.lat,lng:row.lng,
+     liveOperations.push({updateOne:{
+      filter:existing?{_id:existing._id}:{normalizedVehicleNumber:row.vehicleNumber},
+      update:{$set:doc},upsert:!existing
+     }});
+     historyOperations.push({updateOne:{
+      filter:{vehicleNumber:row.vehicleNumber,gpsTime:row.gpsTime,provider:row.provider},
+      update:{$setOnInsert:{vehicle:row.vehicleNumber,vehicleNumber:row.vehicleNumber,lat:row.lat,lng:row.lng,
        ...addressFields(providerLocation),providerVehicleId:row.providerVehicleId?String(row.providerVehicleId):undefined,
        driverName:row.driverName,vehicleStatus:row.vehicleStatus,
        speed:row.speed,ignition:row.ignition,ignitionStatus:row.ignitionStatus,
-       gpsTime:row.gpsTime,provider:row.provider,syncedAt}},
-      {upsert:true}
-     );
-     queueVehicleAddressLookup(row);
+       gpsTime:row.gpsTime,provider:row.provider,syncedAt}},upsert:true
+     }});
+     if(coordinatesChanged)addressLookupRows.push(row);
      synchronizedRegisteredNumbers.add(row.vehicleNumber);
      providerSynchronizedNumbers.add(row.vehicleNumber);
      synchronizedVehicleCount=synchronizedRegisteredNumbers.size;
      }
     });
     gpsPersistences[p.name]=saved;
+    const writeStartedAt=Date.now();
+    try{
+     if(liveOperations.length){
+      await Promise.all([
+       M.VehicleLiveStatus.bulkWrite(liveOperations,{ordered:false}),
+       M.VehicleLocationHistory.bulkWrite(historyOperations,{ordered:false})
+      ]);
+     }
+     console.info('[gps-sync] step completed',{
+      step:`${p.name} bulk writes`,durationMs:Date.now()-writeStartedAt,
+      liveOperations:liveOperations.length,historyOperations:historyOperations.length
+     });
+    }catch(error){
+     console.error('[gps-sync] step failed',{
+      step:`${p.name} bulk writes`,durationMs:Date.now()-writeStartedAt,
+      operations:liveOperations.length,error:error.message,
+      stack:error.stack||'No stack available'
+     });
+     throw error;
+    }
+    queueVehicleAddressLookups(addressLookupRows);
     errorDetails.push(...saved.errors);
     console.error('[gps-sync] matched records',{
      provider:p.name,matched:saved.receivedNumbers.size,mismatches:saved.vehicleNumberMismatches
@@ -947,7 +1130,9 @@ async function runSync(type='manual',options={}){
     console.error('[gps-sync] saved records',{
      provider:p.name,saved:saved.savedNumbers.size,errors:saved.saveErrors
     });
-    if(lockLost)throw new Error('GPS sync stopped after losing the distributed lock');
+    if(Date.now()-attemptedAt.getTime()>GPS_SYNC_LOCK_TTL_MS){
+     throw new Error('GPS sync exceeded the 5-minute lock lifetime');
+    }
     if(saved.vehicleNumberMismatches){
      providerResult.rejected['vehicle number mismatch']=saved.vehicleNumberMismatches;
     }
@@ -1015,6 +1200,9 @@ async function runSync(type='manual',options={}){
     const code=Number(e.response?.status||e.statusCode||0);
     const reason=e.message||e.reason||String(e);
     const message=reason;
+    console.error('[gps-sync] Provider synchronization failed',{
+     provider:p.name,error:message,stack:e.stack||'No stack available'
+    });
     providerResult.ok=false;
     providerResult.status='failed';
     providerResult.reason=reason;
@@ -1057,7 +1245,7 @@ async function runSync(type='manual',options={}){
      inactiveVehiclesSkipped:inactiveSkippedCount,
      unregisteredRecordsIgnored:unregisteredIgnoredCount,
      syncSummary:providerResult.syncSummary,
-     message,code,errors:[...errorDetails,{provider:p.name,message,code}].slice(0,30)
+      message,code,errors:[...errorDetails,{provider:p.name,message,code,stack:e.stack||''}].slice(0,30)
     };
    }finally{
     finalProviderResults[p.name]=providerResult;
@@ -1134,6 +1322,7 @@ async function runSync(type='manual',options={}){
    errorDetails
   });
   const recalculateGeofence=async()=>{
+   const geofenceStartedAt=Date.now();
    console.error('[gps-sync] geofence recalculation started',{type:normalizedType});
    let geofenceError=null;
    try{
@@ -1157,6 +1346,7 @@ async function runSync(type='manual',options={}){
     },{$set:{lastError:finalOutcome.message}});
    }
    console.error('[gps-sync] geofence recalculation finished',{
+    durationMs:Date.now()-geofenceStartedAt,
     warning:Boolean(geofenceError),message:finalOutcome.message
    });
   };
@@ -1184,7 +1374,8 @@ async function runSync(type='manual',options={}){
    syncedCount:totalVehiclesSynced,skippedCount,errorCount:failedVehicleCount
   }});
   console.error('[gps-sync] finish',{
-   type:normalizedType,success,totalVehiclesSynced,failedVehicleCount,
+   type:normalizedType,durationMs:finishedAt.getTime()-startedAt.getTime(),
+   success,totalVehiclesSynced,failedVehicleCount,
    message:outcome.message,warnings:outcome.warnings
   });
   return {
@@ -1237,37 +1428,18 @@ async function runSync(type='manual',options={}){
   }
   throw error;
  }finally{
-  if(heartbeat)clearInterval(heartbeat);
- if(normalizedType==='auto'&&lockAcquired){
-  try{
-   const finishedAt=cycleFinishedAt||new Date();
-   const config=await M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).select('nextExecutionAt retryAttempts').lean();
-   const retriesUsed=isRetry?Number(config?.retryAttempts)||0:0;
-   const retriesAfterCycle=cycleSucceeded?0:retriesUsed+1;
-   const nextRetryAt=cycleSucceeded?null:getGpsRetryAt(finishedAt);
-   await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-    lastExecutionAt:cycleStartedAt,
-    nextExecutionAt:getNextScheduledSyncAt(finishedAt),
-    nextRetryAt,
-    retryAttempts:nextRetryAt?retriesAfterCycle:0,
-    schedulerStatus:'running',schedulerHeartbeatAt:new Date(),
-    ...(cycleSucceeded?{lastSuccessfulAt:finishedAt}:{})
-   }},{upsert:true});
-  }catch(error){
-   console.error('[GPS sync] Could not persist scheduler state',{
-    message:error.message,stack:error.stack
-   });
-  }
- }
   if(statusAcquired){
    try{
     const finishedAt=cycleFinishedAt||new Date();
-    const finalStatus=cycleSucceeded?'Successful':'Failed';
-    await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY},{$set:{
+    const tokenError=!cycleSucceeded&&/WheelsEye returned HTTP (401|403)|access token.*(?:invalid|expired)|WHEELSEYE_API_TOKEN/i
+     .test(`${finalProviderResults.Wheelseye?.reason||''} ${cycleFailureMessage}`);
+    const finalStatus=cycleSucceeded?'Successful':tokenError?'Token error':'Failed';
+    await M.SyncStatus.updateOne({key:SYNC_STATUS_KEY,syncStartedAt:attemptedAt},{$set:{
      isSyncing:false,lastSyncAt:finishedAt,lastSyncType:statusType,lastSyncStatus:finalStatus,
      lastError:cycleFailureMessage,
-     lastRunAt:cycleStartedAt,lastStatus:cycleSucceeded?'success':'failed',
+     lastRunAt:cycleStartedAt,lastStatus:cycleSucceeded?'success':tokenError?'token_error':'failed',
      lastErrorMessage:cycleFailureMessage,
+     ...(cycleSucceeded?{lastSuccessfulSyncAt:finishedAt}:{}),
      syncedCount:synchronizedVehicleCount,
      skippedCount:inactiveVehicleNumbersSkipped.size+
       unregisteredGpsNumbersIgnored.size+unidentifiedGpsRecordsIgnored,
@@ -1276,7 +1448,7 @@ async function runSync(type='manual',options={}){
      ...(normalizedType==='auto'?{lastAutoSyncAt:finishedAt}:{})
     }});
     await M.SyncStatus.collection.updateOne(
-     {key:SYNC_STATUS_KEY},{$unset:{providerResults:''}}
+     {key:SYNC_STATUS_KEY,syncStartedAt:attemptedAt},{$unset:{providerResults:''}}
     );
    }catch(error){
     console.error('[GPS sync] Could not persist final sync status',{
@@ -1294,7 +1466,6 @@ async function runSync(type='manual',options={}){
     });
    }
   }
-  syncing=false;
  }
 }
 
@@ -1404,6 +1575,7 @@ app.get('/api/dashboard',auth,permission('Dashboard','view'),async(req,res)=>{
    return null;
   })
  ]);
+ scheduleSelfHealingSync(syncStatus);
  res.json({
   plants:snapshot.dashboard.plants,transit:snapshot.dashboard.transit,
   registeredCount:snapshot.activeRegisteredCount,
@@ -1605,6 +1777,7 @@ app.get('/api/tracking',auth,permission('GPS Track','view'),async(req,res)=>{
  const [snapshot,syncStatus]=await Promise.all([
   fleetSnapshotService.getOperationalSnapshot(M),getGpsSyncStatus()
  ]);
+ scheduleSelfHealingSync(syncStatus);
  res.json({
   live:snapshot.live,registeredVehicles:snapshot.registeredVehicles,
   registeredCount:snapshot.registeredCount,summary:snapshot.summary,
@@ -2152,158 +2325,6 @@ app.use('/api',(error,req,res,next)=>{
  return res.status(status>=400?status:500).json({error:message,...(referenceCode?{referenceCode}:{})});
 });
 
-function scheduleGpsSyncWake(at){
- if(!syncScheduler?.enabled)return;
- clearTimeout(syncScheduler.wakeTimer);
- const waitMs=Math.max(0,new Date(at).getTime()-Date.now());
- syncScheduler.wakeTimer=setTimeout(()=>{
-  syncScheduler.wakeTimer=null;
-  executeDueGpsSync();
- },waitMs);
- syncScheduler.wakeTimer.unref?.();
-}
-
-async function executeDueGpsSync(){
- if(!syncScheduler?.enabled)return;
- try{
-  const config=await M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean();
-  if(config?.enabled===false){
-   syncScheduler.enabled=false;
-   syncScheduler.cronTask?.stop();
-   clearInterval(syncScheduler.heartbeat);
-   clearTimeout(syncScheduler.wakeTimer);
-   await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-    schedulerStatus:'disabled',schedulerHeartbeatAt:null
-   }});
-   return;
-  }
-  const now=new Date();
-  const nextAt=getNextGpsExecutionAt(now,config||{});
-  syncScheduler.nextAt=nextAt;
-  if(nextAt.getTime()>now.getTime()){
-   if(config?.nextRetryAt&&new Date(config.nextRetryAt).getTime()<=nextAt.getTime()){
-    scheduleGpsSyncWake(config.nextRetryAt);
-   }else{
-    scheduleGpsSyncWake(nextAt);
-   }
-   return;
-  }
-  const retryTime=config?.nextRetryAt?new Date(config.nextRetryAt).getTime():NaN;
-  const scheduledTime=config?.nextExecutionAt?new Date(config.nextExecutionAt).getTime():NaN;
-  const isRetry=Number.isFinite(retryTime)&&retryTime<=now.getTime()&&
-   (!Number.isFinite(scheduledTime)||scheduledTime>now.getTime()&&retryTime<scheduledTime);
-  const result=await runSync('auto',{retry:isRetry,triggerSource:'internal-scheduler'});
-  console.info('[GPS sync] Automatic cycle finished',{
-   started:result.started,success:result.success,
-   totalVehiclesSynced:result.totalVehiclesSynced,failedVehicleCount:result.failedVehicleCount,
-  });
-  if(!result.started){
-   const retryAt=new Date(Date.now()+GPS_SYNC_RETRY_MS);
-   const activeLock=await M.GpsSyncLock.findOne({
-    key:GPS_SYNC_LOCK_KEY,lockUntil:{$gt:new Date()}
-   }).lean();
-   if(activeLock?.type!=='auto'){
-    await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-     nextExecutionAt:getNextScheduledSyncAt(retryAt),nextRetryAt:retryAt,
-     retryAttempts:0,schedulerStatus:'running',schedulerHeartbeatAt:new Date()
-    }},{upsert:true});
-   }
-   scheduleGpsSyncWake(retryAt);
-   return;
-  }
-  const updatedConfig=await M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean();
-  syncScheduler.nextAt=getNextGpsExecutionAt(new Date(),updatedConfig);
-  if(updatedConfig?.nextRetryAt)scheduleGpsSyncWake(updatedConfig.nextRetryAt);
-  else{
-   scheduleGpsSyncWake(syncScheduler.nextAt);
-  }
- }catch(error){
-  console.error('[GPS sync] Automatic cycle failed',{
-   message:error.message,stack:error.stack
-  });
-  const retryAt=new Date(Date.now()+GPS_SYNC_RETRY_MS);
-  try{
-   const config=await M.GpsSyncConfiguration.findOne({key:GPS_SYNC_CONFIG_KEY}).lean();
-   const nextRetryAt=config?.nextRetryAt||retryAt;
-   await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-    nextExecutionAt:config?.nextExecutionAt||getNextScheduledSyncAt(nextRetryAt),
-    nextRetryAt,schedulerStatus:'running',schedulerHeartbeatAt:new Date()
-   }},{upsert:true});
-   scheduleGpsSyncWake(nextRetryAt);
-  }catch(stateError){
-   console.error('[GPS sync] Could not persist retry schedule',{
-    message:stateError.message,stack:stateError.stack
-   });
-   scheduleGpsSyncWake(retryAt);
-  }
- }
-}
-
-async function startGpsSyncScheduler(){
- if(syncScheduler)return;
- const config=await M.GpsSyncConfiguration.findOneAndUpdate(
-  {key:GPS_SYNC_CONFIG_KEY},
-  {$setOnInsert:{enabled:true,intervalMinutes:30,schedulerStatus:'starting'}},
-  {upsert:true,returnDocument:'after'}
- ).lean();
- if(config.enabled===false){
-  syncScheduler={timer:null,nextAt:null,enabled:false,heartbeat:null};
-  await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-   schedulerStatus:'disabled',schedulerHeartbeatAt:null
-  }});
-  console.info('[GPS sync] Backend scheduler is disabled by persistent configuration');
-  return;
- }
- const latestAutoSync=await M.SyncLog.findOne({
-  type:'auto',finishedAt:{$exists:true}
- }).sort({finishedAt:-1}).lean();
- const now=new Date();
- const scheduledAt=config.nextExecutionAt||getNextAutoSyncAt(now,latestAutoSync);
- const nextSyncAt=getNextGpsExecutionAt(now,{...config,nextExecutionAt:scheduledAt},latestAutoSync);
- syncScheduler={wakeTimer:null,nextAt:nextSyncAt,enabled:true,heartbeat:null,cronTask:null};
- await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-  intervalMinutes:30,nextExecutionAt:scheduledAt,
-  schedulerStatus:'running',schedulerMode:'persistent',schedulerHeartbeatAt:now
- }});
- syncScheduler.cronTask=cron.schedule('*/30 * * * *',executeDueGpsSync,{timezone:'UTC'});
- syncScheduler.heartbeat=setInterval(async()=>{
-  try{
-   let cronStatus=syncScheduler.cronTask?.getStatus();
-   if(cronStatus==='stopped'){
-    console.error('[GPS sync] Scheduler cron task stopped unexpectedly; restarting it');
-    await syncScheduler.cronTask.start();
-    cronStatus=syncScheduler.cronTask.getStatus();
-   }else if(cronStatus==='destroyed'||!syncScheduler.cronTask){
-    console.error('[GPS sync] Scheduler cron task is unavailable; recreating it');
-    syncScheduler.cronTask=cron.schedule('*/30 * * * *',executeDueGpsSync,{timezone:'UTC'});
-    cronStatus=syncScheduler.cronTask.getStatus();
-   }
-   if(!['idle','running'].includes(cronStatus)){
-    throw new Error(`Scheduler cron task is unhealthy (${cronStatus||'unknown'} state)`);
-   }
-   await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-    schedulerStatus:'running',schedulerHeartbeatAt:new Date()
-   }});
-  }catch(error){
-   console.error('[GPS sync] Scheduler heartbeat update failed',{
-    message:error.message,stack:error.stack
-   });
-   try{
-    await M.GpsSyncConfiguration.updateOne({key:GPS_SYNC_CONFIG_KEY},{$set:{
-     schedulerStatus:'error',schedulerHeartbeatAt:null
-    }});
-   }catch(stateError){
-    console.error('[GPS sync] Could not persist unhealthy scheduler state',{
-     message:stateError.message,stack:stateError.stack
-    });
-   }
-  }
- },GPS_SYNC_HEARTBEAT_MS);
- syncScheduler.heartbeat.unref?.();
- scheduleGpsSyncWake(nextSyncAt);
- console.info('[GPS sync] Backend scheduler active; next cycle at',syncScheduler.nextAt.toISOString());
-}
-
 async function start(){
  const missing=[];
  if(!String(process.env.MONGO_URI||process.env.MONGODB_URI||'').trim())missing.push('MONGO_URI or MONGODB_URI');
@@ -2320,7 +2341,6 @@ async function start(){
   await ensureInitialized();
   if(!process.env.VERCEL){
    startDailyJobs();
-   await startGpsSyncScheduler();
   }
   const dist=path.join(__dirname,'../frontend/dist');
   if(process.env.NODE_ENV==='production'&&fs.existsSync(dist)){

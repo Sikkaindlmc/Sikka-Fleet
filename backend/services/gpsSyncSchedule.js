@@ -4,11 +4,14 @@ const crypto = require('crypto');
 
 const GPS_SYNC_INTERVAL_MS = 30 * 60 * 1000;          // auto sync every 30 min
 const GPS_SYNC_RETRY_MS = 5 * 60 * 1000;              // retry 5 min after a failure
+const GPS_SYNC_DUPLICATE_WINDOW_MS = 25 * 60 * 1000;
+const GPS_SYNC_RECOVERY_AGE_MS = 35 * 60 * 1000;
+const GPS_SYNC_DELAYED_AGE_MS = 45 * 60 * 1000;
 const GPS_SYNC_HEARTBEAT_MS = 30 * 1000;              // built-in scheduler heartbeat
 const GPS_SYNC_EXTERNAL_HEARTBEAT_MAX_AGE_MS =
   GPS_SYNC_INTERVAL_MS * 2 + 5 * 60 * 1000;           // cron-job.org: allow 65 min
 const GPS_SYNC_CLOCK_SKEW_MS = 60 * 1000;             // tolerate small clock differences
-const GPS_SYNC_STALE_LOCK_MS = 10 * 60 * 1000;        // "in progress" for >10 min = stuck
+const GPS_SYNC_STALE_LOCK_MS = 5 * 60 * 1000;         // "in progress" for >5 min = stuck
 
 /** Safe time parsing: null/''/invalid -> NaN (new Date(null) would wrongly be 1970). */
 function toTime(value) {
@@ -19,6 +22,23 @@ function toTime(value) {
 function nowTime(now) {
   const time = toTime(now);
   return Number.isFinite(time) ? time : Date.now();
+}
+
+function isLastSuccessfulSyncRecent(lastSuccessfulAt, now = new Date(), windowMs = GPS_SYNC_DUPLICATE_WINDOW_MS) {
+  const lastSuccessfulTime = toTime(lastSuccessfulAt);
+  return Number.isFinite(lastSuccessfulTime) && nowTime(now) - lastSuccessfulTime < windowMs;
+}
+
+function shouldSelfHealSync(lastSuccessfulAt, now = new Date()) {
+  const lastSuccessfulTime = toTime(lastSuccessfulAt);
+  return !Number.isFinite(lastSuccessfulTime) ||
+    nowTime(now) - lastSuccessfulTime > GPS_SYNC_RECOVERY_AGE_MS;
+}
+
+function isGpsSyncDelayed(lastSuccessfulAt, now = new Date()) {
+  const lastSuccessfulTime = toTime(lastSuccessfulAt);
+  return !Number.isFinite(lastSuccessfulTime) ||
+    nowTime(now) - lastSuccessfulTime > GPS_SYNC_DELAYED_AGE_MS;
 }
 
 function isGpsSchedulerHealthy(now, config) {
@@ -106,11 +126,17 @@ function getGpsRetryAt(now = new Date()) {
 module.exports = {
   GPS_SYNC_INTERVAL_MS,
   GPS_SYNC_RETRY_MS,
+  GPS_SYNC_DUPLICATE_WINDOW_MS,
+  GPS_SYNC_RECOVERY_AGE_MS,
+  GPS_SYNC_DELAYED_AGE_MS,
   GPS_SYNC_HEARTBEAT_MS,
   GPS_SYNC_EXTERNAL_HEARTBEAT_MAX_AGE_MS,
   GPS_SYNC_STALE_LOCK_MS,
   isGpsSchedulerHealthy,
   isGpsSchedulerSecretValid,
+  isLastSuccessfulSyncRecent,
+  shouldSelfHealSync,
+  isGpsSyncDelayed,
   getNextScheduledSyncAt,
   getNextAutoSyncAt,
   getNextGpsExecutionAt,

@@ -49,7 +49,7 @@ function isTimeout(error) {
 }
 
 function isRetryable(error) {
-  if (isTimeout(error)) return false; // already waited the full timeout; do not double the wait
+  if (isTimeout(error)) return true;
   if (!error.response) return true; // network error (DNS, reset, offline)
   const status = error.response.status;
   return status === 429 || status >= 500;
@@ -106,7 +106,7 @@ async function fetchLive({ baseUrl, timeoutMs } = {}) {
   url.searchParams.set('accessToken', accessToken);
 
   const timeout = Number(timeoutMs || process.env.WHEELSEYE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
-  const maxAttempts = 2;
+  const maxAttempts = 3;
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -139,6 +139,9 @@ async function fetchLive({ baseUrl, timeoutMs } = {}) {
       lastError = new Error(describeError(error, accessToken));
       lastError.status = error.response ? error.response.status : null;
       lastError.code = error.code || null;
+      if (lastError.status === 401 || lastError.status === 403) {
+        console.error(`[gps-sync] WheelsEye token error: ${lastError.message}`);
+      }
       if (attempt < maxAttempts && isRetryable(error)) {
         console.error(`[gps-sync] WheelsEye attempt ${attempt} failed: ${lastError.message}. Retrying...`);
         await wait(RETRY_DELAY_MS);
@@ -148,7 +151,11 @@ async function fetchLive({ baseUrl, timeoutMs } = {}) {
     }
   }
 
-  console.error(`[gps-sync] WheelsEye fetch failed: ${lastError.message}`);
+  console.error('[gps-sync] WheelsEye fetch failed', {
+    error: lastError.message,
+    stack: lastError.stack || 'No stack available',
+    status: lastError.status || null
+  });
   throw lastError;
 }
 

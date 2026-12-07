@@ -324,6 +324,11 @@ function gpsSyncSummaryText(summary){
  const fields=gpsSyncSummaryFields(summary);
  return fields.length?fields.map(([label,value])=>`${label}: ${value}`).join('; '):'';
 }
+function gpsSyncStatusLabel(status){
+ if(status?.lastSyncStatus==='Token error')return status.syncDelayed?'Token error - Delayed':'Token error';
+ if(status?.syncDelayed)return 'Delayed';
+ return status?.lastSyncStatus||'No sync recorded';
+}
 function Dashboard(){
  const {user}=useAuth();
  const canManage=canEdit(user,'dashboard');
@@ -451,14 +456,14 @@ function Dashboard(){
      <Timer aria-hidden="true"/>
     </article>
     <article className="dashboard-info-card dashboard-sync-state">
-     <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?.lastSyncStatus||'No sync recorded'}</strong><p>Last result from saved sync records</p></div>
+     <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':gpsSyncStatusLabel(syncStatus)}</strong><p>{syncStatus?.lastSyncStatus==='Token error'?syncStatus.lastError||'Check the WheelsEye API token.':'Last result from saved sync records'}</p></div>
      <Navigation aria-hidden="true"/>
     </article>
     {canSync&&<AnimatedButton variant="blue" className="dashboard-manual-sync" loading={isSyncing} disabled={isSyncing} onClick={sync} aria-label="GPS Sync">
      {!isSyncing&&<RefreshCw size={22} aria-hidden="true"/>}<span>{isSyncing?'Syncing...':'GPS Sync'}</span>
     </AnimatedButton>}
     <article className="dashboard-info-card dashboard-last-sync">
-     <div><h2>Last Sync</h2><p>{syncStatus?.lastSyncAt?fmtIst(syncStatus.lastSyncAt):'No sync recorded'}</p><p>{syncStatus?.lastSyncStatus||'No result recorded'}</p>{gpsSyncSummaryFields(syncStatus?.syncSummary).length>0&&<dl className="dashboard-sync-summary" aria-label="Last GPS synchronization results">{gpsSyncSummaryFields(syncStatus.syncSummary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}</div>
+     <div><h2>Last Sync</h2><p>{syncStatus?.lastSyncAt?fmtIst(syncStatus.lastSyncAt):'No sync recorded'}</p><p>{gpsSyncStatusLabel(syncStatus)}</p>{gpsSyncSummaryFields(syncStatus?.syncSummary).length>0&&<dl className="dashboard-sync-summary" aria-label="Last GPS synchronization results">{gpsSyncSummaryFields(syncStatus.syncSummary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}</div>
      <History aria-hidden="true"/>
     </article>
    </div>
@@ -982,7 +987,7 @@ function Gps(){
  {tab==='tracking'?<>
  <div className="gps-sync-status">
   <div><small>Next Sync</small><b>{syncCountdown}</b></div>
-  <div><small>Last Sync Result</small><b>{syncStatus.lastSyncStatus||'No sync recorded'}</b></div>
+  <div><small>Last Sync Result</small><b>{gpsSyncStatusLabel(syncStatus)}</b></div>
   <div><small>Last Successful Sync (IST)</small><b>{fmtIst(syncStatus.lastSuccessfulSyncAt)}</b></div>
   <div><small>Last Manual Sync (IST)</small><b>{fmtIst(syncStatus.lastManualSyncAt)}</b></div>
   <div><small>Total Vehicles Synced</small><b>{syncStatus.totalVehiclesSynced||0}</b></div>
