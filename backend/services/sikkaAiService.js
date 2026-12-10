@@ -7,6 +7,7 @@ const {GPS_SYNC_INTERVAL_MS}=require('./gpsSyncSchedule');
 const {getActivePlanExpiryFilter}=require('./planExpiry');
 const {getPlantRadiusMeters}=require('./plantGeofence');
 const {GPS_PROVIDERS,vehicleGpsProviders,primaryGpsProvider}=require('./gpsProviders');
+const {normalizeIgnitionStatus}=require('./gpsProviderData');
 
 const DAY_MS=24*60*60*1000;
 const CHAT_TTL_MS=7*DAY_MS;
@@ -39,6 +40,9 @@ const HINDI_WORDS=[
  [/स्थान|लोकेशन/gu,' location '],
  [/पिछले|पिछली/gu,' pichle '],
  [/सभी|सब/gu,' sabhi '],
+ [/चल रही|चल रहा|चलते|चलती|चालू/gu,' running '],
+ [/खड़ी|खड़ा|खड़ा|रुकी|रुका/gu,' parked '],
+ [/निष्क्रिय/gu,' idle '],
  [/से/gu,' se '],
  [/तक/gu,' tak '],
  [/हैं|है/gu,' hai '],
@@ -306,9 +310,9 @@ function distanceMeters(first,second){
 async function getAiGpsVehicleRows(models,now){
  const [registered,liveRecords,plants,openStays]=await Promise.all([
   models.Vehicle.find({status:'Active'})
-   .select('vehicleNumber gpsLink gpsProviders status').lean(),
+   .select('vehicleNumber gpsLink gpsProviders status vehicleName vehicleMake vehicleModel fuelType vehicleId deviceId imei providerVehicleId driver mobile').lean(),
   models.VehicleLiveStatus.find({provider:{$in:GPS_PROVIDERS}})
-   .select('vehicleNumber lat lng address readableLocation street galiNumber road nearby locality city cityOrVillage district state pincode addressIsCurrent gpsTime syncedAt updatedAt stale provider speed ignition runningStatus vehicleStatus').lean(),
+   .select('vehicleNumber lat lng address readableLocation street galiNumber road nearby locality city cityOrVillage district state pincode addressIsCurrent gpsTime syncedAt updatedAt stale provider speed ignition ignitionStatus runningStatus vehicleStatus currentStatus vehicleName vehicleMake vehicleModel fuelType vehicleId deviceId imei driverName driverNumber totalOdometer fuel lastUpdatedAt lastStatusTime providerCode').lean(),
   models.Plant.find({status:'Active'}).lean(),
   models.VehiclePlantStay.find({exitTime:null}).populate('plant').lean()
  ]);
@@ -352,6 +356,19 @@ async function getAiGpsVehicleRows(models,now){
    :lastGps?'Stale':'GPS data unavailable';
   const base={
    vehicleId:String(vehicle._id||''),vehicleNumber,provider:providerName,lat:lastGps?.lat??null,lng:lastGps?.lng??null,
+   fleetxVehicleId:lastGps?.vehicleId||vehicle.vehicleId||vehicle.providerVehicleId||null,
+   vehicleName:lastGps?.vehicleName||vehicle.vehicleName||null,
+   vehicleMake:lastGps?.vehicleMake||vehicle.vehicleMake||null,
+   vehicleModel:lastGps?.vehicleModel||vehicle.vehicleModel||null,
+   fuelType:lastGps?.fuelType||vehicle.fuelType||null,
+   deviceId:lastGps?.deviceId||vehicle.deviceId||null,
+   imei:lastGps?.imei||vehicle.imei||null,
+   driverName:lastGps?.driverName||vehicle.driver||null,
+   driverNumber:lastGps?.driverNumber||vehicle.mobile||null,
+   totalOdometer:lastGps?.totalOdometer??null,fuel:lastGps?.fuel??null,
+   currentStatus:lastGps?.currentStatus||lastGps?.vehicleStatus||null,
+   ignition:lastGps?.ignition??null,ignitionStatus:normalizeIgnitionStatus(lastGps?.ignitionStatus??lastGps?.ignition),
+   speed:lastGps?.speed??null,lastStatusTime:lastGps?.lastStatusTime||null,
    location:lastGps?readableLocation(lastGps):'Location unavailable',
    street:lastGps?.street||'',galiNumber:lastGps?.galiNumber||'',road:lastGps?.road||'',
    nearby:lastGps?.nearby||'',city:lastGps?.city||'',
@@ -360,7 +377,7 @@ async function getAiGpsVehicleRows(models,now){
    addressIsCurrent:Boolean(lastGps?.addressIsCurrent),
    map:lastGps&&validCoordinates(lastGps.lat,lastGps.lng)
     ?`https://www.google.com/maps?q=${lastGps.lat},${lastGps.lng}`:null,
-   gpsTime:lastGps?.gpsTime||null,lastUpdate:lastGps?.syncedAt||lastGps?.updatedAt||null,
+   gpsTime:lastGps?.gpsTime||null,lastUpdate:lastGps?.lastUpdatedAt||lastGps?.syncedAt||lastGps?.updatedAt||null,
    status,stale:Boolean(lastGps&&!current),currentGps:current,
    plantName:confirmedPlant?.name||null,
    availabilityStatus:confirmedPlant?'Available (confirmed)':candidatePlants.length?'Availability not confirmed':'Not confirmed at a plant'
@@ -411,7 +428,9 @@ function asksAllPlants(text){
 }
 
 function isHistoryQuestion(text){
- return /\b(history|route|past|back date|pichhli|pichle|kahan tha|kahan thi|location history)\b/.test(normalizeText(text));
+ const query=normalizeText(text);
+ return /\b(history|past|back date|pichhli|pichle|kahan tha|kahan thi|location history)\b/.test(query)||
+  /\b(route history|history route)\b/.test(query);
 }
 
 function isLocationQuestion(text){
@@ -431,6 +450,51 @@ function isGpsVehicleListQuestion(text){
  return /\b(all|every|show|list|registered|give me|sabhi|sab|saare)\b/.test(query)&&
   /\b(vehicle|vehicles|gadi|gaadi|gps)\b/.test(query)&&
   !/\bplant\b/.test(query);
+}
+
+function isFleetStatusQuestion(text){
+ const query=normalizeText(text);
+ const asksStatus=/\b(running|idle|parked|moving|stopped|offline|stale|status|summary)\b/.test(query)||
+  /\b(total vehicles|how many vehicles|fleet count|fleet summary|kitne vehicle|kitni gaadi)\b/.test(query);
+ return asksStatus&&
+  /\b(vehicle|vehicles|gadi|gaadi|gps|fleet|running|idle|parked|moving|stopped|offline|stale)\b/.test(query)&&
+  !/\bplant\b/.test(query);
+}
+
+function operationalStatus(vehicle){
+ const status=normalizeText(vehicle?.currentStatus||vehicle?.status||'');
+ if(/\b(running|moving|in motion)\b/.test(status))return 'RUNNING';
+ if(/\bidle\b/.test(status))return 'IDLE';
+ if(/\b(parked|stopped|stop)\b/.test(status))return 'PARKED';
+ const speed=Number(vehicle?.speed);
+ if(Number.isFinite(speed)&&speed>0)return 'RUNNING';
+ const ignition=normalizeIgnitionStatus(vehicle?.ignitionStatus??vehicle?.ignition);
+ if(ignition==='ON')return 'IDLE';
+ if(ignition==='OFF')return 'PARKED';
+ return 'UNKNOWN';
+}
+
+function matchVehicleName(question,vehicles){
+ const query=normalizeText(question);
+ const matches=vehicles.filter(vehicle=>{
+  const name=normalizeText(vehicle.vehicleName);
+  return name.length>2&&query.includes(name);
+ });
+ return matches.length===1?matches[0]:null;
+}
+
+function hasSpecificVehicleName(text){
+ const ignored=new Set([
+  'where','is','the','a','an','my','this','that','right','now','currently','live',
+  'location','position','track','fuel','odometer','driver','contact','phone','status',
+  'vehicle','vehicles','truck','trucks','car','gadi','gaadi','gaadiyan','kahan',
+  'what','whats','which','who','how','many','all','any','available','tell','me','please','of','for',
+  'show','find','hai','hain','abhi','kaun','kitne','kitni','sabhi','sab','saare',
+  'running','moving','idle','parked','stopped','offline','stale',
+  'at','in','on','to','from','plant','plants','availability','outside','exit','exited',
+  'today','yesterday','aaj','kal','bahar','gayi','gaye','gaya','se'
+ ]);
+ return normalizeText(text).split(' ').some(word=>word&&!ignored.has(word));
 }
 
 function isExitQuestion(text){
@@ -529,12 +593,20 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   localized(language,FUTURE_HISTORY_REPLY,'भविष्य की GPS हिस्ट्री उपलब्ध नहीं है। Sikka AI केवल वर्तमान GPS जानकारी और पिछले 45 दिनों के वास्तविक ऐतिहासिक रिकॉर्ड दे सकता है।'),
   'future',{},language
  );
- const vehicleNumber=extractVehicleNumber(query);
+ let vehicleNumber=extractVehicleNumber(query);
  const historyQuestion=isHistoryQuestion(query);
  const availabilityQuestion=isAvailabilityQuestion(query);
  const hasPlantWord=/\bplant\b/.test(normalized);
  const allPlantsQuestion=asksAllPlants(query)||/\bplant availability now\b/.test(normalized);
  const outsideQuestion=isOutsideQuestion(query);
+ let unmatchedVehicleName=false;
+ if(!vehicleNumber&&!historyQuestion&&!hasPlantWord&&!allPlantsQuestion&&!outsideQuestion&&
+  /\b(where|location|position|track|fuel|odometer|driver|contact|phone|status|vehicle|truck|gadi|gaadi|kahan|गाड़ी|गाड़ियां|वाहन|कहाँ|कहां|लोकेशन|स्थान|ईंधन|चालक|ड्राइवर)\b/iu.test(query)){
+  const registered=await models.Vehicle.find({status:'Active'}).select('vehicleNumber vehicleName').lean();
+  const namedVehicle=matchVehicleName(query,registered);
+  if(namedVehicle)vehicleNumber=namedVehicle.vehicleNumber;
+  else unmatchedVehicleName=hasSpecificVehicleName(query);
+ }
  const exitQuestion=outsideQuestion&&(isExitQuestion(query)||dateRequest.found);
  const historicalVehicle=Boolean(vehicleNumber&&(historyQuestion||dateRequest.found));
  const allFleetHistoryQuestion=Boolean(!vehicleNumber&&historyQuestion&&isGpsVehicleListQuestion(query));
@@ -582,6 +654,56 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   );
  }
 
+ if(!vehicleNumber&&isFleetStatusQuestion(query)){
+  if(!hasPageAccess(permissions,'gpsTrack'))return accessDenied(language,'gpsTrack');
+  const [gpsRows,registered]=await Promise.all([
+   getAiGpsVehicleRows(models,now),
+   models.Vehicle.find({status:'Active'})
+    .select('vehicleNumber gpsLink gpsProviders vehicleName vehicleMake vehicleModel fuelType').lean()
+  ]);
+  const rows=[...gpsRows];
+  const withGps=new Set(rows.map(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)));
+  for(const [vehicleNumber,vehicles] of groupByVehicleNumber(registered)){
+   if(withGps.has(vehicleNumber))continue;
+   const vehicle=vehicles[0];
+   rows.push({
+    vehicleNumber,provider:primaryGpsProvider(vehicle),vehicleName:vehicle.vehicleName||null,
+    vehicleMake:vehicle.vehicleMake||null,vehicleModel:vehicle.vehicleModel||null,
+    fuelType:vehicle.fuelType||null,location:'Location unavailable',
+    lat:null,lng:null,gpsTime:null,lastUpdate:null,speed:null,ignition:null,
+    currentStatus:'GPS data unavailable',status:'GPS data unavailable',
+    currentGps:false,stale:false
+   });
+  }
+  const current=rows.filter(vehicle=>vehicle.currentGps);
+  const stale=rows.filter(vehicle=>vehicle.stale&&!vehicle.currentGps);
+  const offline=rows.filter(vehicle=>!vehicle.currentGps&&!vehicle.stale);
+  const groups={
+   running:current.filter(vehicle=>operationalStatus(vehicle)==='RUNNING'),
+   idle:current.filter(vehicle=>operationalStatus(vehicle)==='IDLE'),
+   parked:current.filter(vehicle=>operationalStatus(vehicle)==='PARKED'),
+   unknown:current.filter(vehicle=>operationalStatus(vehicle)==='UNKNOWN')
+  };
+  const counts={
+   total:rows.length,running:groups.running.length,idle:groups.idle.length,
+   parked:groups.parked.length,unknown:groups.unknown.length,
+   stale:stale.length,offline:offline.length
+  };
+  const text=language==='hi'
+   ?`GPS रिकॉर्ड में कुल ${counts.total} पंजीकृत वाहन हैं: ${counts.running} चलते हुए, ${counts.idle} idle, ${counts.parked} parked, ${counts.unknown} स्थिति अज्ञात; ${counts.stale} के रिकॉर्ड पुराने हैं और ${counts.offline} के पास GPS डेटा नहीं है।`
+   :`The GPS records contain ${counts.total} registered vehicles: ${counts.running} running, ${counts.idle} idle, ${counts.parked} parked, ${counts.unknown} with unknown status; ${counts.stale} are stale and ${counts.offline} have no GPS data.`;
+  return answerText(text,'fleetStatus',{
+   counts,
+   running:groups.running.map(vehicle=>vehicle.vehicleNumber),
+   idle:groups.idle.map(vehicle=>vehicle.vehicleNumber),
+   parked:groups.parked.map(vehicle=>vehicle.vehicleNumber),
+   unknown:groups.unknown.map(vehicle=>vehicle.vehicleNumber),
+   stale:stale.map(vehicle=>vehicle.vehicleNumber),
+   offline:offline.map(vehicle=>vehicle.vehicleNumber),
+   rows:rows.map(vehicle=>({...vehicle,operationalStatus:vehicle.currentGps?operationalStatus(vehicle):'OFFLINE'}))
+  },language);
+ }
+
  if(locationQuestion||historicalVehicle||!vehicleNumber&&historyQuestion){
   if(!hasPageAccess(permissions,'gpsTrack'))return accessDenied(language,'gpsTrack');
  }
@@ -589,6 +711,14 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   if(!hasPageAccess(permissions,'dashboard'))return accessDenied(language,'dashboard');
  }
  if(isPlantDetailsQuestion(query)&&!hasPageAccess(permissions,'plant'))return accessDenied(language,'plant');
+
+ if(!vehicleNumber&&unmatchedVehicleName){
+  if(!hasPageAccess(permissions,'gpsTrack'))return accessDenied(language,'gpsTrack');
+  return answerText(
+   localized(language,'No registered vehicle matched that name. Check the vehicle name or ask by its registration number.','इस नाम से कोई पंजीकृत वाहन नहीं मिला। वाहन का नाम जाँचें या registration number से पूछें।'),
+   'vehicleNotFound',{vehicleNameQuery:query},language
+  );
+ }
 
  if(!vehicleNumber&&!isGpsVehicleListQuestion(query)&&
   (isLocationQuestion(query)||historyQuestion&&!hasPlantWord&&!allFleetHistoryQuestion)){
@@ -668,8 +798,9 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
    localized(language,'No registered GPS vehicles were found.','कोई पंजीकृत GPS वाहन नहीं मिला।'),
    'history',{rows:[],total:0,historyRange:{from:start.toISOString(),to:end.toISOString()}},language
   );
+  const vehicleMatchers=vehicleNumbers.map(vehicleNumberRegex).filter(Boolean);
   const filter={
-   $or:[{vehicleNumber:{$in:vehicleNumbers}},{vehicle:{$in:vehicleNumbers}}],
+   $or:[{vehicleNumber:{$in:vehicleMatchers}},{vehicle:{$in:vehicleMatchers}}],
    provider:{$in:GPS_PROVIDERS},
    gpsTime:{$gte:start,$lte:end}
   };
@@ -873,18 +1004,34 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
     ?await resolveLocation(record):record;
    const location=resolvedRecord?readableLocation(resolvedRecord):null;
    const gpsTime=record?.gpsTime||null;
+   const coordinates=record&&validCoordinates(record.lat,record.lng)?`${record.lat}, ${record.lng}`:'N/A';
    const map=record&&validCoordinates(record.lat,record.lng)
     ?`https://www.google.com/maps?q=${record.lat},${record.lng}`:null;
    const text=record
-    ?localized(language,`Live GPS data for ${vehicleNumber} is not available. Last known location: ${location}; last time: ${new Date(gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}.`,`इस वाहन का लाइव GPS डेटा अभी नहीं मिला। पिछली ज्ञात लोकेशन: ${location}; समय: ${new Date(gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}।`)
+    ?localized(language,`Live GPS data for ${vehicleNumber} is not available. Last known location: ${location}; coordinates: ${coordinates}; last time: ${new Date(gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}.`,`इस वाहन का लाइव GPS डेटा अभी नहीं मिला। पिछली ज्ञात लोकेशन: ${location}; निर्देशांक: ${coordinates}; समय: ${new Date(gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}।`)
     :localized(language,'Live GPS data for this vehicle is not available, and no last-known record was found in the permitted 45-day range.','इस वाहन का लाइव GPS डेटा उपलब्ध नहीं है और अनुमत 45 दिनों में पिछला रिकॉर्ड नहीं मिला।');
    return answerText(text,'vehicleMissing',{
-    vehicleNumber,location,speed:record?.speed??'N/A',ignition:record?.ignition??'N/A',
+    vehicleNumber,location,
+    speed:record?.provider==='FleetX'
+     ?record.speed??'N/A'
+     :normalizeIgnitionStatus(record?.ignitionStatus??record?.ignition)==='OFF'
+      ?0:record?.speed??'N/A',
+    ignition:record?.ignition??'N/A',
+    vehicleName:record?.vehicleName||vehicle.vehicleName||null,
+    vehicleMake:record?.vehicleMake||vehicle.vehicleMake||null,
+    vehicleModel:record?.vehicleModel||vehicle.vehicleModel||null,
+    fuelType:record?.fuelType||vehicle.fuelType||null,
+    driverName:record?.driverName||vehicle.driver||null,
+    driverNumber:record?.driverNumber||vehicle.mobile||null,
+    fuel:record?.fuel??'N/A',odometer:record?.totalOdometer??'N/A',
+    currentStatus:record?.currentStatus||record?.vehicleStatus||'Offline',
+    vehicleId:record?.vehicleId||vehicle.vehicleId||vehicle.providerVehicleId||null,
+    deviceId:record?.deviceId||vehicle.deviceId||null,imei:record?.imei||vehicle.imei||null,
     gpsTime,provider:record?.provider||liveRecord?.provider||
      (hasGpsConfiguration(vehicle)?primaryGpsProvider(vehicle)||GPS_PROVIDER:'No GPS provider'),
     addressIsCurrent:Boolean(resolvedRecord?.addressIsCurrent),
     plantName:'Availability not confirmed',nearestPlantName:stay?.plant?.name||null,
-    lastUpdate:resolvedRecord?.syncedAt||resolvedRecord?.updatedAt||null,
+    lastUpdate:resolvedRecord?.lastUpdatedAt||resolvedRecord?.syncedAt||resolvedRecord?.updatedAt||null,
     street:resolvedRecord?.street||'',galiNumber:resolvedRecord?.galiNumber||'',
     road:resolvedRecord?.road||'',nearby:resolvedRecord?.nearby||'',
     city:resolvedRecord?.city||'',cityOrVillage:resolvedRecord?.cityOrVillage||resolvedRecord?.city||'',
@@ -906,21 +1053,38 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
     .filter(plant=>validCoordinates(plant.lat,plant.lng))
     .sort((a,b)=>distanceMeters(live,a)-distanceMeters(live,b))[0]?.name||null;
   }
-  const speed=live.speed==null?'N/A':String(live.speed);
+  const speed=live.provider==='FleetX'
+   ?live.speed==null?'N/A':String(live.speed)
+   :normalizeIgnitionStatus(live.ignitionStatus??live.ignition)==='OFF'
+    ?'0':live.speed==null?'N/A':String(live.speed);
   const ignition=live.ignition==null?'N/A':String(live.ignition);
+  const vehicleName=live.vehicleName||vehicle.vehicleName||null;
+  const driverName=live.driverName||vehicle.driver||null;
+  const driverNumber=live.driverNumber||vehicle.mobile||null;
+  const fuel=live.fuel??'N/A';
+  const odometer=live.totalOdometer??'N/A';
+  const currentStatus=live.currentStatus||live.vehicleStatus||live.runningStatus||'Unknown';
+  const coordinates=validCoordinates(live.lat,live.lng)?`${live.lat}, ${live.lng}`:'N/A';
+  const lastUpdate=live.lastUpdatedAt||live.syncedAt||live.gpsTime||null;
   const map=validCoordinates(live.lat,live.lng)?`https://www.google.com/maps?q=${live.lat},${live.lng}`:null;
   const text=language==='hi'
-   ?`${vehicleNumber} की लोकेशन: ${location}। स्पीड: ${speed}; IGN: ${ignition}; GPS समय: ${live.gpsTime?new Date(live.gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE}):'N/A'}; प्रदाता: ${live.provider||GPS_PROVIDER}; स्थिति: ${live.runningStatus||live.vehicleStatus||'Unknown'}; प्लांट: ${plantName}${!plantConfirmed&&nearestPlantName?`; निकटतम प्लांट: ${nearestPlantName}`:''}${stayAllowed?`; प्रवेश: ${new Date(stay.entryTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}; ठहराव: ${formatDuration(stayDuration)}`:stay?' प्लांट में 45 दिनों से अधिक समय से है':''}।`
-   :`${vehicleNumber} location: ${location}. Speed: ${speed}; ignition: ${ignition}; GPS time: ${live.gpsTime?new Date(live.gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE}):'N/A'}; provider: ${live.provider||GPS_PROVIDER}; status: ${live.runningStatus||live.vehicleStatus||'Unknown'}; plant: ${plantName}${!plantConfirmed&&nearestPlantName?`; nearest plant: ${nearestPlantName}`:''}${stayAllowed?`; entry: ${new Date(stay.entryTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}; stay: ${formatDuration(stayDuration)}`:stay?' in plant for more than 45 days':''}.`;
+   ?`${vehicleName?`${vehicleName} (${vehicleNumber})`:`${vehicleNumber}`} की लोकेशन: ${location}। निर्देशांक: ${coordinates}; स्पीड: ${speed}; ignition: ${ignition}; स्थिति: ${currentStatus}; GPS समय: ${live.gpsTime?new Date(live.gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE}):'N/A'}; अंतिम अपडेट: ${lastUpdate?new Date(lastUpdate).toLocaleString('en-IN',{timeZone:TIME_ZONE}):'N/A'}; ईंधन: ${fuel}; ओडोमीटर: ${odometer}; ड्राइवर: ${driverName||'N/A'} (${driverNumber||'N/A'}); प्लांट: ${plantName}${!plantConfirmed&&nearestPlantName?`; निकटतम प्लांट: ${nearestPlantName}`:''}${stayAllowed?`; प्रवेश: ${new Date(stay.entryTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}; ठहराव: ${formatDuration(stayDuration)}`:stay?' प्लांट में 45 दिनों से अधिक समय से है':''}।`
+   :`${vehicleName?`${vehicleName} (${vehicleNumber})`:`${vehicleNumber}`} location: ${location}. Coordinates: ${coordinates}; speed: ${speed}; ignition: ${ignition}; status: ${currentStatus}; GPS time: ${live.gpsTime?new Date(live.gpsTime).toLocaleString('en-IN',{timeZone:TIME_ZONE}):'N/A'}; last update: ${lastUpdate?new Date(lastUpdate).toLocaleString('en-IN',{timeZone:TIME_ZONE}):'N/A'}; fuel: ${fuel}; odometer: ${odometer}; driver: ${driverName||'N/A'} (${driverNumber||'N/A'}); provider: ${live.provider||GPS_PROVIDER}; plant: ${plantName}${!plantConfirmed&&nearestPlantName?`; nearest plant: ${nearestPlantName}`:''}${stayAllowed?`; entry: ${new Date(stay.entryTime).toLocaleString('en-IN',{timeZone:TIME_ZONE})}; stay: ${formatDuration(stayDuration)}`:stay?' in plant for more than 45 days':''}.`;
   return answerText(text,'vehicle',{
-   vehicleNumber,location,speed,ignition,gpsTime:live.gpsTime||null,
-   lastUpdate:live.syncedAt||live.updatedAt||null,provider:live.provider||GPS_PROVIDER,
+   vehicleNumber,vehicleName,vehicleMake:live.vehicleMake||vehicle.vehicleMake||null,
+   vehicleModel:live.vehicleModel||vehicle.vehicleModel||null,fuelType:live.fuelType||vehicle.fuelType||null,
+   driverName,driverNumber,fuel,odometer,
+   vehicleId:live.vehicleId||vehicle.vehicleId||vehicle.providerVehicleId||null,
+   deviceId:live.deviceId||vehicle.deviceId||null,imei:live.imei||vehicle.imei||null,
+   currentStatus,providerCode:live.providerCode||null,
+   location,speed,ignition,ignitionStatus:live.ignitionStatus||normalizeIgnitionStatus(ignition),gpsTime:live.gpsTime||null,
+   lastUpdate:lastUpdate||live.updatedAt||null,provider:live.provider||GPS_PROVIDER,
    addressIsCurrent:Boolean(live.addressIsCurrent),
    street:live.street||'',galiNumber:live.galiNumber||'',road:live.road||'',
    nearby:live.nearby||'',city:live.city||'',cityOrVillage:live.cityOrVillage||live.city||'',
    district:live.district||'',
    state:live.state||'',pincode:live.pincode||'',
-   plantName,nearestPlantName,plantConfirmed,status:live.runningStatus||live.vehicleStatus||'Unknown',
+   plantName,nearestPlantName,plantConfirmed,status:currentStatus,
    entryTime:stayAllowed?stay.entryTime:null,
    stay:stayDuration?formatDuration(stayDuration):stay?'45+ days':null,
    stayHours:stayDuration?.hours??null,lat:live.lat,lng:live.lng,map,stale:Boolean(live.stale)

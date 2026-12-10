@@ -5,7 +5,7 @@ const assert=require('node:assert/strict');
 const axios=require('axios');
 const {fetchLive}=require('../services/wheelseyeService');
 
-test('WheelsEye retries a failed request at most twice before succeeding',async()=>{
+test('WheelsEye retries a failed request once before succeeding',async()=>{
  const originalGet=axios.get;
  const originalUrl=process.env.WHEELSEYE_API_URL;
  const originalToken=process.env.WHEELSEYE_API_TOKEN;
@@ -16,7 +16,7 @@ test('WheelsEye retries a failed request at most twice before succeeding',async(
  process.env.WHEELSEYE_TIMEOUT_MS='25';
  axios.get=async()=>{
   calls++;
-  if(calls<3){
+  if(calls<2){
    const error=new Error('request timed out');
    error.code='ETIMEDOUT';
    error.isAxiosError=true;
@@ -27,7 +27,7 @@ test('WheelsEye retries a failed request at most twice before succeeding',async(
  try{
   const response=await fetchLive();
   assert.equal(response.data.success,true);
-  assert.equal(calls,3);
+  assert.equal(calls,2);
  }finally{
   axios.get=originalGet;
   if(originalUrl===undefined)delete process.env.WHEELSEYE_API_URL;

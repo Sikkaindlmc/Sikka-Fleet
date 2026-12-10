@@ -115,10 +115,10 @@ async function getPlantAvailability(models,plant,now=new Date()){
 async function getActiveVehicle(models,vehicleNumber){
  const normalized=normalizeVehicleNumber(vehicleNumber);
  const exact=await models.Vehicle.findOne({vehicleNumber:normalized,status:'Active'})
-  .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId gpsProviders driver mobile plant createdAt updatedAt').lean();
+  .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId vehicleId deviceId imei vehicleName vehicleMake vehicleModel fuelType gpsProviders driver mobile plant createdAt updatedAt').lean();
  if(exact)return {...exact,vehicleNumber:normalized};
  const matches=await models.Vehicle.find({status:'Active'})
-  .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId gpsProviders driver mobile plant createdAt updatedAt').lean();
+  .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId vehicleId deviceId imei vehicleName vehicleMake vehicleModel fuelType gpsProviders driver mobile plant createdAt updatedAt').lean();
  const record=preferredVehicle(matches.filter(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)===normalized));
  return record?{...record,vehicleNumber:normalized}:null;
 }
@@ -128,11 +128,11 @@ async function getCurrentVehicle(models,vehicleNumber,{includeInactive=false}={}
  if(!vehicle&&includeInactive){
   const normalized=normalizeVehicleNumber(vehicleNumber);
   const exact=await models.Vehicle.findOne({vehicleNumber:normalized})
-   .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId gpsProviders driver mobile plant createdAt updatedAt').lean();
+   .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId vehicleId deviceId imei vehicleName vehicleMake vehicleModel fuelType gpsProviders driver mobile plant createdAt updatedAt').lean();
   if(exact)vehicle={...exact,vehicleNumber:normalized};
   else{
    const matches=await models.Vehicle.find({})
-    .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId gpsProviders driver mobile plant createdAt updatedAt').lean();
+    .select('vehicleNumber normalizedVehicleNumber status fleetType gpsLink providerVehicleId vehicleId deviceId imei vehicleName vehicleMake vehicleModel fuelType gpsProviders driver mobile plant createdAt updatedAt').lean();
    const record=preferredVehicle(matches.filter(item=>normalizeVehicleNumber(item.vehicleNumber)===normalized));
    vehicle=record?{...record,vehicleNumber:normalized}:null;
   }

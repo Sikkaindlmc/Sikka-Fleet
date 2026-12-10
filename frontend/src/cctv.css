@@ -1,0 +1,79 @@
+.cctv-date-filter{display:flex;flex-direction:column;gap:6px;color:#475569;font-size:12px;font-weight:700}
+.cctv-date-filter input,.cctv-controls input,.cctv-controls select{
+ min-height:42px;padding:9px 11px;border:1px solid #dbe2ea;border-radius:10px;background:#fff;color:#172033
+}
+.cctv-layout{display:grid;grid-template-columns:minmax(260px,.78fr) minmax(0,1.7fr);gap:16px;align-items:start}
+.cctv-camera-panel,.cctv-playback-panel{
+ min-width:0;padding:16px;border:1px solid #e5e7eb;border-radius:18px;background:#fff;
+ box-shadow:0 10px 30px rgba(30,41,59,.06)
+}
+.cctv-panel-heading{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.cctv-panel-heading h2{display:flex;align-items:center;gap:8px;margin:0;font-size:17px}
+.cctv-panel-heading>span{display:grid;min-width:28px;height:28px;place-items:center;padding:0 7px;border-radius:999px;background:#eef2ff;color:#4338ca;font-size:12px;font-weight:800}
+.cctv-search{max-width:none;margin:0 0 12px}
+.cctv-search input{width:100%;min-width:0}
+.cctv-camera-list{display:flex;max-height:620px;flex-direction:column;gap:8px;overflow:auto}
+.cctv-camera-card{
+ display:flex;align-items:center;gap:10px;width:100%;min-width:0;padding:11px;border:1px solid #e2e8f0;
+ border-radius:12px;background:#fff;color:#172033;text-align:left;cursor:pointer;transition:border-color .15s,background .15s
+}
+.cctv-camera-card:hover,.cctv-camera-card.selected{border-color:#6366f1;background:#eef2ff}
+.cctv-camera-icon{display:grid;width:38px;height:38px;flex:0 0 38px;place-items:center;border-radius:11px;background:#e0e7ff;color:#4338ca}
+.cctv-camera-info{display:flex;min-width:0;flex:1;flex-direction:column;gap:3px}
+.cctv-camera-info strong,.cctv-camera-info span,.cctv-camera-info small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cctv-camera-info strong{font-size:13px}
+.cctv-camera-info span{color:#64748b;font-size:12px}
+.cctv-camera-info small{color:#94a3b8;font-size:10px}
+.cctv-status{flex:0 0 auto;padding:4px 7px;border-radius:999px;background:#f1f5f9;color:#64748b;font-size:10px;font-weight:800;text-transform:capitalize}
+.cctv-status.online{background:#dcfce7;color:#166534}
+.cctv-status.offline{background:#fee2e2;color:#991b1b}
+.cctv-message{display:flex;min-height:130px;align-items:center;justify-content:center;gap:9px;padding:18px;color:#64748b;font-size:13px;text-align:center}
+.cctv-message.error,.cctv-playback-error{color:#991b1b}
+.cctv-selected-camera{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.cctv-selected-camera h2{margin:4px 0;font-size:20px}
+.cctv-selected-camera span{color:#64748b;font-size:13px}
+.cctv-controls{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;padding:14px;border:1px solid #e5e7eb;border-radius:14px;background:#f8fafc}
+.cctv-controls label{display:flex;min-width:150px;flex:1;flex-direction:column;gap:6px;color:#475569;font-size:12px;font-weight:700}
+.cctv-controls .animated-btn{min-height:42px}
+.cctv-empty-player{display:flex;min-height:380px;flex-direction:column;align-items:center;justify-content:center;padding:20px;color:#64748b;text-align:center}
+.cctv-empty-player svg{color:#818cf8}
+.cctv-empty-player h2{margin:12px 0 4px;color:#334155}
+.cctv-empty-player p{margin:0;font-size:13px}
+.cctv-player-frame{position:relative;margin-top:16px;overflow:hidden;border-radius:14px;background:#0b1020}
+.cctv-player-frame video,.cctv-player-frame iframe{display:block;width:100%;height:auto;min-height:320px;max-height:70vh;border:0;background:#0b1020;object-fit:contain}
+.cctv-player-frame iframe{height:56.25vw;max-height:70vh}
+.cctv-player-error{position:absolute;inset:auto 0 0;padding:10px;background:rgba(127,29,29,.92);color:#fff;font-size:13px;text-align:center}
+.cctv-open-video{display:flex;align-items:center;justify-content:center;gap:7px;padding:11px;background:#1f2937;color:#e0e7ff;font-size:13px;font-weight:700;text-decoration:none}
+.cctv-open-video:hover{background:#374151}
+.cctv-preparing{display:flex;align-items:center;justify-content:center;gap:10px;min-height:230px;color:#475569;font-weight:700}
+.cctv-playback-error{margin-top:14px;padding:13px;border:1px solid #fecaca;border-radius:12px;background:#fef2f2;font-size:13px;line-height:1.5}
+.cctv-spin{animation:cctv-spin 1s linear infinite}
+@keyframes cctv-spin{to{transform:rotate(360deg)}}
+:root[data-theme=dark] .cctv-date-filter,:root[data-theme=dark] .cctv-controls label{color:#cbd5e1}
+:root[data-theme=dark] .cctv-date-filter input,:root[data-theme=dark] .cctv-controls input,:root[data-theme=dark] .cctv-controls select{
+ border-color:#374151;background:#111827;color:#e5e7eb
+}
+:root[data-theme=dark] .cctv-camera-panel,:root[data-theme=dark] .cctv-playback-panel{
+ border-color:#374151;background:#1f2937;color:#e5e7eb
+}
+:root[data-theme=dark] .cctv-panel-heading>span{background:#312e81;color:#e0e7ff}
+:root[data-theme=dark] .cctv-camera-card{border-color:#374151;background:#111827;color:#e5e7eb}
+:root[data-theme=dark] .cctv-camera-card:hover,:root[data-theme=dark] .cctv-camera-card.selected{border-color:#818cf8;background:#25275c}
+:root[data-theme=dark] .cctv-camera-info span,:root[data-theme=dark] .cctv-selected-camera span{color:#9ca3af}
+:root[data-theme=dark] .cctv-controls{border-color:#374151;background:#111827}
+:root[data-theme=dark] .cctv-empty-player h2{color:#e5e7eb}
+:root[data-theme=dark] .cctv-playback-error{border-color:#7f1d1d;background:#2b1515;color:#fecaca}
+@media(max-width:900px){
+ .cctv-layout{grid-template-columns:1fr}
+ .cctv-camera-list{max-height:330px}
+ .cctv-empty-player{min-height:260px}
+}
+@media(max-width:600px){
+ .cctv-page .page-head{flex-wrap:wrap;gap:12px}
+ .cctv-date-filter{width:100%}
+ .cctv-date-filter input{width:100%}
+ .cctv-controls{align-items:stretch}
+ .cctv-controls label{min-width:calc(50% - 8px)}
+ .cctv-controls .animated-btn{width:100%}
+ .cctv-player-frame video,.cctv-player-frame iframe{min-height:220px}
+}

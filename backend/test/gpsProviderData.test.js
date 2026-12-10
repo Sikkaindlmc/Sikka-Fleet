@@ -2,7 +2,7 @@ const test=require('node:test');
 const assert=require('node:assert/strict');
 const {mapProviderPayload}=require('../services/gpsProviderData');
 
-test('WheelsEye mapping keeps API speed, ignition, and address values unchanged',()=>{
+test('WheelsEye mapping preserves IGN and address while showing zero speed when IGN is OFF',()=>{
  const now=new Date('2024-01-01T00:01:00Z');
  const address='Road 4, Example City';
  const mapped=mapProviderPayload({data:[{
@@ -12,7 +12,7 @@ test('WheelsEye mapping keeps API speed, ignition, and address values unchanged'
  assert.equal(mapped.received,1);
  assert.equal(mapped.records.length,1);
  assert.equal(mapped.records[0].vehicleNumber,'AB123');
- assert.equal(mapped.records[0].speed,'0.0');
+ assert.equal(mapped.records[0].speed,0);
  assert.equal(mapped.records[0].ignition,false);
  assert.equal(mapped.records[0].ignitionStatus,'OFF');
  assert.equal(mapped.records[0].provider,'Wheelseye');
@@ -31,6 +31,16 @@ test('WheelsEye structured address fields use the returned formatted address',()
  assert.equal(mapped.records[0].ignitionStatus,'ON');
 });
 
+test('FleetX speed remains exactly as returned even when ignition is OFF',()=>{
+ const now=new Date('2024-01-01T00:01:00Z');
+ const mapped=mapProviderPayload({vehicles:[{
+  vehicleNumber:'AB123',latitude:12.5,longitude:77.6,speed:37,
+  ignitionStatus:'OFF',lastUpdatedAt:'2024-01-01T00:00:00Z'
+ }]},'FleetX',{now});
+ assert.equal(mapped.records[0].speed,37);
+ assert.equal(mapped.records[0].ignitionStatus,'OFF');
+});
+
 test('FleetX payload maps nested vehicle identity and live GPS fields',()=>{
  const mapped=mapProviderPayload({data:[{
   vehicle:{vehicleNumber:'UP14GT3942'},
@@ -45,6 +55,80 @@ test('FleetX payload maps nested vehicle identity and live GPS fields',()=>{
  assert.equal(mapped.records[0].lng,77.209);
  assert.equal(mapped.records[0].speed,42);
  assert.equal(mapped.records[0].ignitionStatus,'ON');
+});
+
+test('FleetX mapping preserves vehicle, driver, fuel, odometer, and provider metadata',()=>{
+ const mapped=mapProviderPayload({vehicles:[{
+  vehicleId:'fx-vehicle-1',vehicleNumber:'UP14GT3942',vehicleName:'North route truck',
+  vehicleMake:'Tata',vehicleModel:'407',fuelType:'Diesel',
+  latitude:28.6139,longitude:77.209,speed:0,status:'ON',currentStatus:'IDLE',
+  driver:{name:'A Driver',mobile:'9876543210'},deviceId:'device-1',imei:'imei-1',
+  totalOdometer:12345,otherAttributes:{fuel:72,FUEL_NORMALISED:70,customFlag:true},
+  lastUpdatedAt:'2024-01-01T00:00:00Z',lastStatusTime:'2024-01-01T00:00:30Z'
+ }]},'FleetX',{now:new Date('2024-01-01T00:01:00Z')});
+ const [record]=mapped.records;
+ assert.equal(record.vehicleId,'fx-vehicle-1');
+ assert.equal(record.vehicleName,'North route truck');
+ assert.equal(record.vehicleMake,'Tata');
+ assert.equal(record.vehicleModel,'407');
+ assert.equal(record.fuelType,'Diesel');
+ assert.equal(record.driverName,'A Driver');
+ assert.equal(record.driverNumber,'9876543210');
+ assert.equal(record.deviceId,'device-1');
+ assert.equal(record.imei,'imei-1');
+ assert.equal(record.totalOdometer,12345);
+ assert.equal(record.fuel,72);
+ assert.equal(record.ignitionStatus,'ON');
+ assert.equal(record.currentStatus,'IDLE');
+ assert.equal(record.runningStatus,'Idle');
+ assert.equal(record.providerCode,'Fleetx');
+ assert.equal(record.providerAttributes.customFlag,true);
+ assert.equal(record.lastUpdatedAt.toISOString(),'2024-01-01T00:00:00.000Z');
+ assert.equal(record.lastStatusTime.toISOString(),'2024-01-01T00:00:30.000Z');
+});
+
+test('FleetX camera-device suffix remains a separate vehicle registration',()=>{
+ const mapped=mapProviderPayload({vehicles:[{
+  vehicleNumber:'UP14TT8797_CAM',
+  latitude:28.6139,longitude:77.209,speed:5,ignitionStatus:'ON',
+  lastUpdatedAt:'2024-01-01T00:00:00Z'
+ }]},'FleetX',{now:new Date('2024-01-01T00:01:00Z')});
+
+ assert.equal(mapped.records.length,1);
+ assert.equal(mapped.records[0].vehicleNumber,'UP14TT8797_CAM');
+});
+
+test('FleetX history fields map numeric IDs, uppercase ignition, speed, and odometer',()=>{
+ const mapped=mapProviderPayload({vehicles:[{
+  VEHICLE_ID:18563,VEHICLE_NUMBER:'UP14TT8797_CAM',VEHICLE_NAME:'Truck 8797',
+  LATITUDE:28.6139,LONGITUDE:77.209,STATUS:'OFF',SPEED:18,
+  CREATE_DATE:'2024-01-01T00:00:00Z',DEVICE_ID:'device-8797',
+  TOTAL_ODOMETER:52100,CURRENT_ODOMETER:52000
+ }]},'FleetX',{now:new Date('2024-01-01T00:01:00Z')});
+ const [record]=mapped.records;
+ assert.equal(record.vehicleId,18563);
+ assert.equal(record.vehicleNumber,'UP14TT8797_CAM');
+ assert.equal(record.vehicleName,'Truck 8797');
+ assert.equal(record.ignitionStatus,'OFF');
+ assert.equal(record.speed,18);
+ assert.equal(record.deviceId,'device-8797');
+ assert.equal(record.totalOdometer,52100);
+});
+
+test('FleetX can resolve a missing registration number by its provider vehicle ID',()=>{
+ const payload={vehicles:[{
+  vehicleId:'fx-vehicle-1',vehicleName:'North route truck',
+  latitude:28.6139,longitude:77.209,speed:5,status:'ON',
+  lastUpdatedAt:'2024-01-01T00:00:00Z'
+ }]};
+ const options={
+  now:new Date('2024-01-01T00:01:00Z'),
+  resolveVehicleNumber:record=>record.vehicleId==='fx-vehicle-1'?'UP14GT3942':null
+ };
+ const mapped=mapProviderPayload(payload,'FleetX',options);
+ assert.equal(mapped.records[0].vehicleNumber,'UP14GT3942');
+ assert.equal(mapped.records[0].vehicleName,'North route truck');
+ assert.deepEqual(mapProviderPayload(payload,'FleetX',{now:options.now}).rejected,{'missing vehicle number':1});
 });
 
 test('provider mapping never infers running status from speed or ignition',()=>{

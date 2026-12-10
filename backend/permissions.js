@@ -4,6 +4,7 @@ const PERMISSION_PAGES={
  plant:'Plant',
  gpsTrack:'GPS Track',
  users:'Users',
+ cctv:'CCTV',
  sikkaAi:'Sikka AI'
 };
 

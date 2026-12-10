@@ -99,6 +99,27 @@ test('provider records match only active linked registry vehicles and normalize 
  assert.equal(partition.duplicateRecordCount,1);
 });
 
+test('FleetX provider matching keeps the camera vehicle registration unchanged',async()=>{
+ const camera={vehicleNumber:'UP14TT8797_CAM',status:'Active',gpsLink:'FleetX'};
+ const partition=partitionProviderRecords({
+  records:[{vehicleNumber:'UP14TT8797_CAM',gpsTime:new Date('2026-01-01T00:00:00Z')}],
+  vehicles:[camera],providerName:'FleetX',
+  isLinked:(vehicle,provider)=>vehicle.gpsLink===provider
+ });
+ assert.equal(partition.eligibleRecords[0].vehicleNumber,'UP14TT8797_CAM');
+
+ let savedRecord;
+ const persisted=await persistMatchedRecords({
+  records:partition.eligibleRecords,
+  vehiclesByNumber:new Map([['UP14TT8797CAM',camera]]),
+  providerName:'FleetX',
+  isLinked:(vehicle,provider)=>vehicle.gpsLink===provider,
+  persistRecord:async record=>{savedRecord=record}
+ });
+ assert.equal(savedRecord.vehicleNumber,'UP14TT8797_CAM');
+ assert.equal(persisted.savedNumbers.has('UP14TT8797CAM'),true);
+});
+
 test('inactive and unregistered provider records do not become sync failures',async()=>{
  const partition=partitionProviderRecords({
   vehicles:[{vehicleNumber:'UP14FT9150',status:'Inactive',provider:'Wheelseye'}],

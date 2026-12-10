@@ -252,6 +252,84 @@ test('answers the exact UP14FT9150 Location phrasing from GPS snapshot data',asy
  assert.equal(answer.map,'https://www.google.com/maps?q=28.5,77.4');
 });
 
+test('answers FleetX location requests by vehicle name with telemetry from stored GPS records',async()=>{
+ const vehicle={vehicleNumber:'UP14GT3942',status:'Active',gpsLink:'FleetX',vehicleName:'North route truck'};
+ const live={
+  vehicleNumber:vehicle.vehicleNumber,provider:'FleetX',providerCode:'Fleetx',
+  vehicleName:'North route truck',vehicleMake:'Tata',vehicleModel:'407',fuelType:'Diesel',
+  driverName:'A Driver',driverNumber:'9876543210',vehicleId:'fx-vehicle-1',
+  deviceId:'device-1',imei:'imei-1',totalOdometer:12345,fuel:72,
+  currentStatus:'IDLE',speed:0,ignition:true,ignitionStatus:'ON',
+  address:'Dasna, Uttar Pradesh',lat:28.5,lng:77.4,gpsTime:now,syncedAt:now
+ };
+ const answer=await service.answerQuestion('Where is North route truck right now?',{
+  models:makeModels({
+   Plant:{find:()=>chain([])},
+   Vehicle:{find:()=>chain([vehicle]),findOne:()=>one(vehicle)},
+   VehicleLiveStatus:{find:()=>chain([live]),findOne:()=>one(live)}
+  }),now
+ });
+ assert.equal(answer.type,'vehicle');
+ assert.equal(answer.vehicleNumber,'UP14GT3942');
+ assert.equal(answer.vehicleName,'North route truck');
+ assert.equal(answer.location,'Dasna, Uttar Pradesh');
+ assert.equal(answer.fuel,72);
+ assert.equal(answer.odometer,12345);
+ assert.equal(answer.driverName,'A Driver');
+ assert.equal(answer.driverNumber,'9876543210');
+ assert.equal(answer.vehicleId,'fx-vehicle-1');
+ assert.match(answer.text,/fuel: 72; odometer: 12345/);
+});
+
+test('preserves FleetX speed for an ignition-OFF vehicle in AI answers',async()=>{
+ const vehicle={vehicleNumber:'UP14GT3942',status:'Active',gpsLink:'FleetX'};
+ const live={
+  vehicleNumber:vehicle.vehicleNumber,provider:'FleetX',lat:28.5,lng:77.4,
+  gpsTime:now,speed:32,ignition:false,ignitionStatus:'OFF',currentStatus:'PARKED'
+ };
+ const answer=await service.answerQuestion('Where is UP14GT3942 now?',{
+  models:makeModels({
+   Plant:{find:()=>chain([])},
+   Vehicle:{find:()=>chain([vehicle]),findOne:()=>one(vehicle)},
+   VehicleLiveStatus:{find:()=>chain([live]),findOne:()=>one(live)}
+  }),now
+ });
+
+ assert.equal(answer.type,'vehicle');
+ assert.equal(answer.speed,'32');
+ assert.equal(answer.ignitionStatus,'OFF');
+});
+
+test('summarizes FleetX RUNNING, IDLE, PARKED, stale, and offline records from stored data',async()=>{
+ const vehicles=[
+  {vehicleNumber:'UP14GT0001',status:'Active',gpsLink:'FleetX'},
+  {vehicleNumber:'UP14GT0002',status:'Active',gpsLink:'FleetX'},
+  {vehicleNumber:'UP14GT0003',status:'Active',gpsLink:'FleetX'},
+  {vehicleNumber:'UP14GT0004',status:'Active',gpsLink:'FleetX'},
+  {vehicleNumber:'UP14GT0005',status:'Active',gpsLink:'FleetX'},
+  {vehicleNumber:'UP14GT0006',status:'Active'}
+ ];
+ const records=[
+  {vehicleNumber:'UP14GT0001',provider:'FleetX',lat:28.5,lng:77.4,gpsTime:now,currentStatus:'RUNNING',speed:20,ignition:true},
+  {vehicleNumber:'UP14GT0002',provider:'FleetX',lat:28.5,lng:77.4,gpsTime:now,currentStatus:'IDLE',speed:0,ignition:true},
+  {vehicleNumber:'UP14GT0003',provider:'FleetX',lat:28.5,lng:77.4,gpsTime:now,currentStatus:'PARKED',speed:0,ignition:false},
+  {vehicleNumber:'UP14GT0004',provider:'FleetX',lat:28.5,lng:77.4,gpsTime:new Date(now.getTime()-60*60*1000),stale:true}
+ ];
+ const answer=await service.answerQuestion('Which vehicles are RUNNING, IDLE, or PARKED?',{
+  models:makeModels({
+   Vehicle:{find:()=>chain(vehicles)},
+   VehicleLiveStatus:{find:()=>chain(records)}
+  }),now
+ });
+ assert.equal(answer.type,'fleetStatus');
+ assert.deepEqual(answer.counts,{total:6,running:1,idle:1,parked:1,unknown:0,stale:1,offline:2});
+ assert.deepEqual(answer.running,['UP14GT0001']);
+ assert.deepEqual(answer.idle,['UP14GT0002']);
+ assert.deepEqual(answer.parked,['UP14GT0003']);
+ assert.deepEqual(answer.stale,['UP14GT0004']);
+ assert.deepEqual(answer.offline,['UP14GT0005','UP14GT0006']);
+});
+
 test('answers vehicle history with readable data and Google map links',async()=>{
  const record={gpsTime:new Date('2026-11-20T08:30:00.000Z'),address:'Dasna, UP',speed:'42',ignition:'ON',lat:28.5,lng:77.4};
  const testModels=makeModels({

@@ -4,6 +4,26 @@
  gap:8px;
  margin:12px 0;
 }
+.gps-provider-status-grid{
+ display:grid;
+ grid-template-columns:repeat(auto-fit,minmax(260px,1fr));
+ gap:10px;
+ margin:12px 0;
+}
+.gps-provider-status{
+ min-width:0;
+ padding:12px 14px;
+ border:1px solid #dbe2ea;
+ border-radius:11px;
+ background:#fff;
+ color:#334155;
+}
+.gps-provider-status.has-error{border-color:#fecaca;background:#fff7f7;color:#991b1b}
+.gps-provider-status-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.gps-provider-status h2{margin:0;color:#172033;font-size:14px}
+.gps-provider-status p{margin:7px 0 0;font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.gps-provider-status small{display:block;margin-top:6px;color:#64748b;font-size:11px}
+.gps-provider-status.has-error h2{color:#991b1b}
 .gps-sync-status>div{
  display:flex;
  min-width:0;
@@ -43,6 +63,10 @@
 }
 :root[data-theme=dark] .gps-sync-status small{color:#9ca3af}
 :root[data-theme=dark] .gps-sync-errors{border-color:#7f1d1d;background:#2b1515;color:#fecaca}
+:root[data-theme=dark] .gps-provider-status{border-color:#374151;background:#111827;color:#d1d5db}
+:root[data-theme=dark] .gps-provider-status h2{color:#e5e7eb}
+:root[data-theme=dark] .gps-provider-status.has-error{border-color:#7f1d1d;background:#2b1515;color:#fecaca}
+:root[data-theme=dark] .gps-provider-status.has-error h2{color:#fecaca}
 @media(max-width:600px){
  .gps-sync-status{grid-template-columns:repeat(2,minmax(0,1fr))}
  .gps-sync-status>div{padding:9px}

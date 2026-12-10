@@ -32,17 +32,17 @@ services:
         sync: false
       - key: FLEETX_LIVE_URL
         sync: false
-      - key: FLEETX_BY_NUMBER_URL
+      - key: FLEETX_BASE_URL
+        sync: false
+      - key: FLEETX_CLIENT_ID
         sync: false
       - key: FLEETX_HISTORY_URL
         sync: false
-      - key: FLEETX_BASIC_AUTH
+      - key: FLEETX_AUTH_HEADER
         sync: false
       - key: FLEETX_USERNAME
         sync: false
       - key: FLEETX_PASSWORD
-        sync: false
-      - key: FLEETX_TOKEN
         sync: false
       - key: CRON_SECRET
         sync: false

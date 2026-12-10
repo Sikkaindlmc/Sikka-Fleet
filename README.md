@@ -17,33 +17,74 @@ npm install --prefix frontend
 npm install --prefix backend
 ```
 
-The backend environment is already configured in `backend/.env`. Keep this file private and never commit it.
+The backend loads environment variables from `backend/.env` (see
+`backend/config/env.js`), not a root-level `.env`. Keep this file private and
+never commit it. The backend development command watches `backend/.env` and
+restarts automatically when it changes. Startup prints a FleetX configuration
+status line with only set/missing indicators; it never prints environment values.
 
 ### GPS providers
 
 WheelsEye and FleetX are selected per registered vehicle. Provider endpoints
 and credentials are configured only on the backend; the frontend receives
-neither URLs nor credentials. FleetX performs a credential login before each
-sync, uses the returned bearer token for live data, and retries once after a
-401 by logging in again. WheelsEye and FleetX sync independently, so a failed
-provider does not prevent the other provider or overwrite the failed
+neither URLs nor credentials. FleetX login tokens are cached in server memory,
+sent as bearer tokens with the configured `clientid`, and refreshed with one
+retry after HTTP 401 or 403. WheelsEye and FleetX sync independently, so a
+failed provider does not prevent the other provider or overwrite the failed
 provider's last-known GPS data.
 
-Configure FleetX using `FLEETX_LOGIN_URL`, `FLEETX_LIVE_URL`,
-`FLEETX_BY_NUMBER_URL`, `FLEETX_HISTORY_URL`, `FLEETX_BASIC_AUTH`,
-`FLEETX_USERNAME`, `FLEETX_PASSWORD`, and optionally `FLEETX_TOKEN`. Sync
-authentication always uses a fresh token from the login response; the optional
-token value is only included in error redaction. Use the login/live/by-number
-endpoint values supplied by FleetX. The history endpoint is not currently
-called and should remain empty until FleetX confirms its correct URL. Run
-`node backend/scripts/testFleetx.js` locally to test login, live fleet data,
-and one registered FleetX vehicle; output masks configured values and does not
-print bearer tokens.
+Configure these FleetX variables in `backend/.env` for local development and
+in Vercel's server-side Project Settings → Environment Variables for Preview
+and Production:
 
-FleetX response fields are normalized for vehicle number, coordinates, speed,
-ignition, and GPS time. The integration currently supports the live-fleet
-endpoint; the provided by-vehicle endpoint is not required for scheduled fleet
-syncs.
+```dotenv
+FLEETX_BASE_URL=https://api.fleetx.io
+FLEETX_LOGIN_URL=https://api.fleetx.io/api/v1/login
+FLEETX_LIVE_URL=https://api.fleetx.io/api/v1/analytics/live
+FLEETX_HISTORY_URL=https://api.fleetx.io/api/v2/trips/merged
+FLEETX_CLIENT_ID=fleetxweb
+FLEETX_USERNAME=
+FLEETX_PASSWORD=
+FLEETX_AUTH_HEADER=
+FLEETX_DMS_BASE_URL=https://api.fleetx.io
+FLEETX_BEARER_TOKEN=
+```
+
+Set `FLEETX_AUTH_HEADER` to the Basic value that works in Postman. The backend
+sends it as `Authorization: Basic <value>` and trims whitespace, avoiding a
+duplicate `Basic` prefix. Empty values and the
+`<YOUR_BASIC_AUTH_IF_NEEDED>` placeholder are rejected with a clear server
+configuration error. Keep credentials out of source control and frontend
+variables. GPS Track requests FleetX history on demand when the selected period
+has no matching local records; normal live syncs do not fetch trip history.
+
+The CCTV page requests DVR recordings through the backend, uses Asia/Kolkata
+dates and times, and accepts FleetX HTTP 200 or 202 responses. The optional
+`FLEETX_DMS_BASE_URL` defaults to `https://api.fleetx.io`; the optional
+`FLEETX_BEARER_TOKEN` is a server-only fallback token. CCTV page access is
+controlled by the CCTV View permission. The page currently plays recorded
+video only; it does not offer a separate live view.
+
+FleetX live records are normalized and stored with the existing live GPS
+records, including provider IDs, driver details, status, odometer, fuel and
+extra attributes when supplied. GPS data is matched by vehicle number or a
+unique registered provider/device identifier. Unmatched FleetX units are
+upserted into unregistered live records and do not become business vehicle
+registrations automatically. Run
+`node backend/scripts/test-fleetx.js` from the repository root to verify login,
+live vehicles, and today's history against FleetX (uses configured credentials
+and prints only statuses, vehicle numbers, and history point count). The normal
+protected sync endpoint is
+`POST /api/sync` for an authenticated user with sync permission, or
+`POST /api/internal/gps-sync` with `x-cron-secret` for a configured scheduler.
+Verify the result at `GET /api/sync/status`, then confirm the vehicle in GPS
+Track and ask Sikka AI for its latest location/status.
+
+GPS Track shows separate WheelsEye and FleetX vehicle counts and provider
+health. Provider errors are translated to plain-language messages; the browser
+does not receive raw provider errors, response codes, credentials, or URLs.
+Vehicles with no GPS data and duplicate-registration errors are identified
+there by provider and registration number.
 
 Plant occupancy is derived from real GPS coordinates. DASNA uses a 300 m
 geofence; Salt and Tea use 500 m geofences. Other plants use their configured
@@ -114,6 +155,14 @@ npm run dev
 - Frontend: http://localhost:5173
 - Backend: http://localhost:5000
 
+Locally, the backend runs both GPS providers once at startup and then every 30
+minutes while it is running. Vercel continues to use the protected
+`/api/sync/cron` endpoint. A GPS sync can only update registered vehicles linked
+to that provider; register or link FleetX vehicles in Vehicle Registry to have
+their GPS records appear in the live vehicle list. When FleetX returns data but
+there are no linked registrations, GPS Track reports the received count and
+explains that the records need to be linked.
+
 The first administrator account is created from the private `ADMIN_USERNAME` and
 `ADMIN_PASSWORD` environment variables. Set a strong password before starting the
 backend for the first time. Do not put credentials in this README or commit them.
@@ -130,8 +179,8 @@ Use the root `npm run build` command and set the Output Directory to
 variables in Vercel for every required environment: `MONGO_URI` (or
 `MONGODB_URI`), `MONGODB_DB_NAME`, `JWT_SECRET`, `ADMIN_USERNAME`,
 `ADMIN_PASSWORD`, `WHEELSEYE_API_URL`, `WHEELSEYE_API_TOKEN`, `CRON_SECRET`,
-`CRONJOB_API_KEY`, `CRONJOB_API_BASE`, `CRONJOB_JOB_ID`, and the eight
-`FLEETX_*` variables listed above. External cron-job.org credentials and
+`CRONJOB_API_KEY`, `CRONJOB_API_BASE`, `CRONJOB_JOB_ID`, and the FleetX
+variables listed above. External cron-job.org credentials and
 provider connection details are server-side only. GPS synchronization does
 not require cron-job.org job lookup; any configured scheduler can use the
 protected sync endpoint. The backend also accepts the legacy cron aliases
@@ -197,6 +246,26 @@ that Dashboard shows only business sync information, and use the admin-only
 `GET /api/vehicles/consistency` endpoint to compare the Vehicle Registry,
 Dashboard, and GPS Track counts. Dashboard widgets omit inactive registrations;
 the consistency response reports both total and active registration counts.
+
+### GPS provider verification
+
+1. Add the FleetX endpoint/client ID values and rotated `FLEETX_USERNAME`,
+   `FLEETX_PASSWORD`, and `FLEETX_AUTH_HEADER` as server-only variables
+   in Vercel Preview and Production. Do not use a `VITE_` variable. Redeploy
+   after changing environment variables.
+2. Register each vehicle with its actual GPS provider. In local development,
+   run `node backend/scripts/test-fleetx.js` to check FleetX login, live data,
+   and today's first-vehicle history, then
+   trigger `POST /api/sync` while authenticated or call the protected
+   `GET /api/sync/cron` endpoint with `x-cron-secret`.
+3. Check `GET /api/sync/status`, GPS Track's separate provider status/count
+   cards, provider filters, and per-vehicle GPS data. Compare plant/Outside
+   widgets against GPS Track and query a current and historical date range.
+4. To test isolation safely, use a Vercel Preview deployment with an
+   intentionally incorrect FleetX password. Trigger one sync and verify
+   WheelsEye can still complete, FleetX's last successful data remains visible
+   as stale, and GPS Track displays a plain-language FleetX error. Restore the
+   rotated credential and redeploy. Do not run this failure test in Production.
 
 ## Local production build
 

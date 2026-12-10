@@ -60,7 +60,12 @@ function partitionProviderRecords({
       unidentifiedRecordCount++;
       continue;
     }
-    const normalizedRecord = { ...record, vehicleNumber: number };
+    const normalizedRecord = {
+      ...record,
+      vehicleNumber: providerName === 'FleetX'
+        ? String(record.vehicleNumber).trim().toUpperCase()
+        : number
+    };
     const previous = uniqueRecords.get(number);
     if (!previous) {
       uniqueRecords.set(number, normalizedRecord);
@@ -141,7 +146,10 @@ async function persistMatchedRecords({
   };
 
   async function processRecord(record) {
-    const number = record && record.vehicleNumber;
+    const recordNumber = record && record.vehicleNumber;
+    const number = providerName === 'FleetX'
+      ? normalizeVehicleNumber(recordNumber)
+      : recordNumber;
     try {
       const vehicle = findVehicle(number);
       if (!vehicle || !isLinked(vehicle, providerName)) {
@@ -160,10 +168,10 @@ async function persistMatchedRecords({
     } catch (error) {
       saveErrors++;
       if (errors.length < MAX_ERROR_SAMPLES) {
-        errors.push({ vehicleNumber: number || null, message: errorMessage(error) });
+        errors.push({ vehicleNumber: recordNumber || null, message: errorMessage(error) });
       }
       if (logger && typeof logger.error === 'function') {
-        logger.error(`[gps-sync] save failed for ${number || 'unknown vehicle'}: ${errorMessage(error)}`);
+        logger.error(`[gps-sync] save failed for ${recordNumber || 'unknown vehicle'}: ${errorMessage(error)}`);
       }
     }
   }

@@ -42,3 +42,43 @@ test('vehicle records canonicalize numbers and schemas enforce normalized unique
   keys.normalizedVehicleNumber===1&&options.unique&&options.partialFilterExpression?.exitTime===null
  ));
 });
+
+test('FleetX provider vehicle IDs retain their numeric type in GPS records',async()=>{
+ const live=new models.VehicleLiveStatus({
+  vehicleNumber:'UP14TT8797',provider:'FleetX',vehicleId:18563,providerVehicleId:18563
+ });
+ await live.validate();
+ assert.equal(live.vehicleId,18563);
+ assert.equal(live.providerVehicleId,18563);
+
+ const vehicle=new models.Vehicle({
+  vehicleNumber:'UP14TT8797',fleetType:'Own Fleet',gpsLink:'FleetX',
+  gpsProviders:[{name:'FleetX',vehicleId:18563}]
+ });
+ await vehicle.validate();
+ assert.equal(vehicle.gpsProviders[0].vehicleId,18563);
+});
+
+test('FleetX camera registrations preserve the API name while remaining distinct from the base vehicle',async()=>{
+ const camera=new models.Vehicle({
+  vehicleNumber:' up14tt8797_cam ',fleetType:'Own Fleet',gpsLink:'FleetX'
+ });
+ await camera.validate();
+ assert.equal(camera.vehicleNumber,'UP14TT8797_CAM');
+ assert.equal(camera.normalizedVehicleNumber,'UP14TT8797CAM');
+
+ const live=new models.VehicleLiveStatus({
+  vehicleNumber:'UP14TT8797_CAM',provider:'FleetX',lat:28.6,lng:77.2
+ });
+ await live.validate();
+ assert.equal(live.vehicleNumber,'UP14TT8797_CAM');
+ assert.equal(live.normalizedVehicleNumber,'UP14TT8797CAM');
+
+ const history=new models.VehicleLocationHistory({
+  vehicle:'UP14TT8797_CAM',vehicleNumber:'UP14TT8797_CAM',
+  provider:'FleetX',gpsTime:new Date('2026-01-01T00:00:00Z')
+ });
+ await history.validate();
+ assert.equal(history.vehicleNumber,'UP14TT8797_CAM');
+ assert.notEqual(camera.normalizedVehicleNumber,normalizeVehicleNumber('UP14TT8797'));
+});

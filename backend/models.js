@@ -13,6 +13,7 @@ const permissionSchema = new mongoose.Schema({
   plant:{type:pagePermissionSchema,default:()=>({})},
   gpsTrack:{type:pagePermissionSchema,default:()=>({})},
   users:{type:pagePermissionSchema,default:()=>({})},
+  cctv:{type:pagePermissionSchema,default:()=>({})},
   sikkaAi:{type:pagePermissionSchema,default:()=>({})}
 },{_id:false});
 
@@ -24,11 +25,11 @@ const userSchema=new mongoose.Schema({
 
 const vehicleGpsProviderSchema=new mongoose.Schema({
  name:{type:String,enum:GPS_PROVIDERS,required:true},
- vehicleId:String
+ vehicleId:mongoose.Schema.Types.Mixed
 },{_id:false});
 
 const vehicleSchema=new mongoose.Schema({
- vehicleNumber:{type:String,required:true,unique:true,set:normalizeVehicleNumber},
+ vehicleNumber:{type:String,required:true,unique:true},
  normalizedVehicleNumber:{type:String,required:true},
  fleetType:{type:String,enum:['Own Fleet','Contract Fleet'],required:true},
  gpsLink:{type:String,enum:GPS_PROVIDERS,required:true},
@@ -37,12 +38,17 @@ const vehicleSchema=new mongoose.Schema({
  plant:{type:String,trim:true},
  createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},
  updatedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},
- providerVehicleId:{type:String},gpsProviders:{type:[vehicleGpsProviderSchema],default:[]},
+ providerCode:String,
+ providerVehicleId:mongoose.Schema.Types.Mixed,vehicleId:mongoose.Schema.Types.Mixed,deviceId:String,imei:String,
+ vehicleName:String,vehicleMake:String,vehicleModel:String,fuelType:String,
+ gpsProviders:{type:[vehicleGpsProviderSchema],default:[]},
  status:{type:String,enum:['Active','Inactive'],default:'Active'}
 },{timestamps:true});
 vehicleSchema.pre('validate',function(){
  const normalized=normalizeVehicleNumber(this.vehicleNumber);
- this.vehicleNumber=normalized;
+ this.vehicleNumber=this.gpsLink==='FleetX'
+  ?String(this.vehicleNumber||'').trim().toUpperCase()
+  :normalized;
  this.normalizedVehicleNumber=normalized;
 });
 vehicleSchema.index({normalizedVehicleNumber:1},{unique:true,partialFilterExpression:{normalizedVehicleNumber:{$type:'string'}}});
@@ -56,13 +62,17 @@ plantSchema.index({code:1},{unique:true,sparse:true});
 plantSchema.index({plantId:1},{unique:true,sparse:true});
 
 const liveSchema=new mongoose.Schema({
- vehicleNumber:{type:String,required:true,unique:true,index:true,set:normalizeVehicleNumber},
+ vehicleNumber:{type:String,required:true,unique:true,index:true},
  normalizedVehicleNumber:{type:String,required:true},lat:Number,lng:Number,speed:mongoose.Schema.Types.Mixed,
  ignition:{type:mongoose.Schema.Types.Mixed,default:null},ignitionStatus:{type:String,enum:['ON','OFF','UNKNOWN'],default:'UNKNOWN'},
  gpsTime:Date,syncedAt:Date,provider:{type:String,enum:GPS_PROVIDERS},
  address:String,heading:Number,unregistered:{type:Boolean,default:false},stale:{type:Boolean,default:false},
  lastGoodTime:Date,runningStatus:{type:String,enum:['Moving','Stopped','Idle','Unknown'],default:'Unknown'},
- providerVehicleId:String,driverName:String,vehicleStatus:String,
+ providerVehicleId:mongoose.Schema.Types.Mixed,vehicleId:mongoose.Schema.Types.Mixed,vehicleName:String,vehicleMake:String,vehicleModel:String,
+ fuelType:String,deviceId:String,imei:String,driverName:String,driverNumber:String,
+ totalOdometer:mongoose.Schema.Types.Mixed,fuel:mongoose.Schema.Types.Mixed,
+ currentStatus:String,lastUpdatedAt:Date,lastStatusTime:Date,providerCode:String,
+ providerAttributes:mongoose.Schema.Types.Mixed,vehicleStatus:String,
  readableLocation:String,street:String,plotNumber:String,houseNumber:String,galiNumber:String,road:String,
  building:String,sector:String,nearby:String,nearestLocation:String,nearestLocationCategory:String,
  nearestLocationDistanceMeters:Number,nearbyProvider:String,locality:String,city:String,
@@ -73,24 +83,37 @@ const liveSchema=new mongoose.Schema({
 },{timestamps:true});
 liveSchema.pre('validate',function(){
  const normalized=normalizeVehicleNumber(this.vehicleNumber);
- this.vehicleNumber=normalized;
+ this.vehicleNumber=this.provider==='FleetX'
+  ?String(this.vehicleNumber||'').trim().toUpperCase()
+  :normalized;
  this.normalizedVehicleNumber=normalized;
 });
 liveSchema.index({normalizedVehicleNumber:1},{unique:true,partialFilterExpression:{normalizedVehicleNumber:{$type:'string'}}});
 
 const historySchema=new mongoose.Schema({
  vehicle:{type:String,required:true,index:true,set:normalizeVehicleNumber},
- vehicleNumber:{type:String,set:value=>value?normalizeVehicleNumber(value):value},lat:Number,lng:Number,address:String,
+ vehicleNumber:{type:String},lat:Number,lng:Number,address:String,
  readableLocation:String,street:String,plotNumber:String,houseNumber:String,galiNumber:String,road:String,
  building:String,sector:String,nearby:String,nearestLocation:String,nearestLocationCategory:String,
  nearestLocationDistanceMeters:Number,nearbyProvider:String,locality:String,city:String,
  cityOrVillage:String,district:String,division:String,state:String,pincode:String,country:String,
  geocodedAt:Date,addressLat:Number,addressLng:Number,addressIsCurrent:{type:Boolean,default:false},
  addressDistanceKm:Number,geocodingProvider:String,
- providerVehicleId:String,driverName:String,vehicleStatus:String,
+ providerVehicleId:mongoose.Schema.Types.Mixed,vehicleId:mongoose.Schema.Types.Mixed,vehicleName:String,vehicleMake:String,vehicleModel:String,
+ fuelType:String,deviceId:String,imei:String,driverName:String,driverNumber:String,
+ totalOdometer:mongoose.Schema.Types.Mixed,fuel:mongoose.Schema.Types.Mixed,
+ currentStatus:String,lastUpdatedAt:Date,lastStatusTime:Date,providerCode:String,
+ providerAttributes:mongoose.Schema.Types.Mixed,vehicleStatus:String,
  speed:mongoose.Schema.Types.Mixed,ignition:mongoose.Schema.Types.Mixed,
  ignitionStatus:{type:String,enum:['ON','OFF','UNKNOWN'],default:'UNKNOWN'},
  gpsTime:{type:Date,index:true},provider:String,syncedAt:{type:Date,default:Date.now}
+});
+historySchema.pre('validate',function(){
+ if(this.vehicleNumber){
+  this.vehicleNumber=this.provider==='FleetX'
+   ?String(this.vehicleNumber).trim().toUpperCase()
+   :normalizeVehicleNumber(this.vehicleNumber);
+ }
 });
 historySchema.index({vehicleNumber:1,gpsTime:1});
 historySchema.index({vehicleNumber:1,gpsTime:1,provider:1},{unique:true,sparse:true});
@@ -124,11 +147,11 @@ const planSchema=new mongoose.Schema({
 planSchema.index({expiresAt:1},{expireAfterSeconds:0});
 
 const providerStatusSchema=new mongoose.Schema({
- provider:{type:String,enum:GPS_PROVIDERS,unique:true},status:{type:String,enum:['Connected','Disconnected','Error'],default:'Disconnected'},
+ provider:{type:String,enum:GPS_PROVIDERS,unique:true},status:{type:String,enum:['Connected','Disconnected','Error','Disabled'],default:'Disconnected'},
  lastAttemptTime:Date,lastSuccessTime:Date,lastErrorMessage:String,lastErrorCode:Number,lastErrorTime:Date,vehicleCount:{type:Number,default:0},
  vehiclesReceived:{type:Number,default:0},vehiclesNotResponding:{type:Number,default:0},
  syncErrors:{type:Number,default:0},inactiveVehiclesSkipped:{type:Number,default:0},
- unregisteredRecordsIgnored:{type:Number,default:0},
+ unregisteredRecordsIgnored:{type:Number,default:0},lastRegistrationError:{type:String,default:''},
  apiResponseStatus:Number
 },{timestamps:true});
 const gpsSettingSchema=new mongoose.Schema({
@@ -204,6 +227,13 @@ const shareSchema=new mongoose.Schema({
 },{timestamps:true});
 
 const appSettingSchema=new mongoose.Schema({key:{type:String,unique:true},value:String},{timestamps:true});
+const fleetxAuthTokenSchema=new mongoose.Schema({
+ key:{type:String,required:true,unique:true},
+ accessToken:{type:String,required:true,select:false},
+ refreshToken:{type:String,select:false},
+ tokenType:{type:String,default:'bearer'},
+ expiresAt:{type:Date,default:null}
+},{timestamps:true,collection:'fleetx_auth_tokens'});
 const auditSchema=new mongoose.Schema({action:String,user:String,details:Object,ip:String},{timestamps:true});
 const geocodeCacheSchema=new mongoose.Schema({
  key:{type:String,required:true,unique:true},
@@ -293,6 +323,7 @@ module.exports={
  ShareLink:mongoose.model('ShareLink',shareSchema),
  GpsSyncConfiguration:mongoose.model('GpsSyncConfiguration',gpsSyncConfigurationSchema,'gps_sync_configuration'),
  AppSetting:mongoose.model('AppSetting',appSettingSchema),AuditLog:mongoose.model('AuditLog',auditSchema),
+ FleetXAuthToken:mongoose.model('FleetXAuthToken',fleetxAuthTokenSchema),
  GeocodeCache:mongoose.model('GeocodeCache',geocodeCacheSchema),
  GeocodeRequestSlot:mongoose.model('GeocodeRequestSlot',geocodeRequestSlotSchema,'geocode_request_slots'),
  GeoPlace:mongoose.model('GeoPlace',geoPlaceSchema,'geo_places'),

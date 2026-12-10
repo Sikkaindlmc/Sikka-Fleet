@@ -9,6 +9,7 @@ test('converts legacy levels and always grants Dashboard view',()=>{
   Plant:'View',
   'GPS Track':'None',
   Users:'None',
+  CCTV:'None',
   'Sikka AI':'View'
  });
  assert.deepEqual(permissions,{
@@ -17,8 +18,18 @@ test('converts legacy levels and always grants Dashboard view',()=>{
   plant:{view:true,edit:false},
   gpsTrack:{view:false,edit:false},
   users:{view:false,edit:false},
+  cctv:{view:false,edit:false},
   sikkaAi:{view:true,edit:false}
  });
+});
+
+test('CCTV is off by default for sub-users and available to administrators',()=>{
+ const userPermissions=normalizePermissions({});
+ assert.deepEqual(userPermissions.cctv,{view:false,edit:false});
+ const adminPermissions=normalizePermissions({},true);
+ assert.deepEqual(adminPermissions.cctv,{view:true,edit:true});
+ assert.equal(hasPermission(userPermissions,'CCTV','view'),false);
+ assert.equal(hasPermission(adminPermissions,'CCTV','view',true),true);
 });
 
 test('Edit implies View and Sikka AI never grants write access',()=>{

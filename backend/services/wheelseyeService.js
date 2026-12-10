@@ -106,7 +106,7 @@ async function fetchLive({ baseUrl, timeoutMs } = {}) {
   url.searchParams.set('accessToken', accessToken);
 
   const timeout = Number(timeoutMs || process.env.WHEELSEYE_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS;
-  const maxAttempts = 3;
+  const maxAttempts = 2;
   let lastError = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -143,7 +143,7 @@ async function fetchLive({ baseUrl, timeoutMs } = {}) {
         console.error(`[gps-sync] WheelsEye token error: ${lastError.message}`);
       }
       if (attempt < maxAttempts && isRetryable(error)) {
-        console.error(`[gps-sync] WheelsEye attempt ${attempt} failed: ${lastError.message}. Retrying...`);
+        console.error(`[gps-sync] WheelsEye request failed; retrying once: ${lastError.message}`);
         await wait(RETRY_DELAY_MS);
         continue;
       }

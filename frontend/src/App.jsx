@@ -2,7 +2,7 @@ import React,{createContext,useCallback,useContext,useEffect,useRef,useState,Sus
 import {BrowserRouter,Routes,Route,Navigate,useNavigate,useLocation,useParams} from 'react-router-dom';
 import {motion,AnimatePresence} from 'framer-motion';
 import {createPortal} from 'react-dom';
-import {LayoutDashboard,Truck,Factory,MapPin,Users,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,MapPinned,ChevronRight,AlertTriangle,Navigation,Copy,LocateFixed,Maximize2,Minimize2,Timer,History} from 'lucide-react';
+import {LayoutDashboard,Truck,Factory,MapPin,Users,Video,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,MapPinned,ChevronRight,AlertTriangle,Copy,LocateFixed,Maximize2,Minimize2} from 'lucide-react';
 import axios from 'axios';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
@@ -13,6 +13,7 @@ import './permissions.css';
 import './chat.css';
 import './gps.css';
 import './error.css';
+import CctvPage from './CctvPage.jsx';
 import {getErrorMessage,isGpsSyncSuccessful,isRecordResponse,normalizeDashboardData} from './errorHandling.js';
 
 const API_BASE_URL=String(import.meta.env.VITE_API_BASE_URL||'/api').trim().replace(/\/+$/,'');
@@ -135,7 +136,10 @@ const formatPlanDeparture=value=>{
  const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
  return `${values.day}-${values.month}-${values.year} ${values.hour}:${values.minute} ${String(values.dayPeriod||'').toUpperCase()}`;
 };
-const speedText=vehicle=>vehicle?.speed==null?'N/A':vehicle.speed;
+const speedText=vehicle=>vehicle?.provider==='FleetX'
+ ?vehicle?.speed==null?'N/A':vehicle.speed
+ :getIgnitionStatus(vehicle?.ignitionStatus??vehicle?.ignition)==='OFF'
+ ?0:vehicle?.speed==null?'N/A':vehicle.speed;
 const ignitionText=value=>{
  const status=getIgnitionStatus(value);
  return status==='UNKNOWN'?'N/A':status;
@@ -148,6 +152,7 @@ const PERMISSION_PAGES=[
  {key:'plant',label:'Plant'},
  {key:'gpsTrack',label:'GPS Track'},
  {key:'users',label:'Users'},
+ {key:'cctv',label:'CCTV'},
  {key:'sikkaAi',label:'Sikka AI'}
 ];
 const createDefaultPermissions=()=>({
@@ -156,6 +161,7 @@ const createDefaultPermissions=()=>({
  plant:{view:false,edit:false},
  gpsTrack:{view:false,edit:false},
  users:{view:false,edit:false},
+ cctv:{view:false,edit:false},
  sikkaAi:{view:false,edit:false}
 });
 const canView=(user,key)=>Boolean(isAdminUser(user)||key==='dashboard'||user?.permissions?.[key]?.view===true);
@@ -282,7 +288,7 @@ function NoAccess(){return <div className="empty-state"><X size={44}/><h2>No acc
 function Layout(){
  const {user,logout}=useAuth();const [drawer,setDrawer]=useState(false);const [ai,setAi]=useState(false);const [dark,setDark]=useState(false);const nav=useNavigate();const location=useLocation();
  useEffect(()=>{document.documentElement.dataset.theme=dark?'dark':'light'},[dark]);
- const links=[['Dashboard','/dashboard',LayoutDashboard,'dashboard'],['Vehicle Registry','/vehicles',Truck,'vehicleRegistry'],['Plant','/plants',Factory,'plant'],['GPS Track','/gps',MapPin,'gpsTrack'],['Users','/users',Users,'users']];
+ const links=[['Dashboard','/dashboard',LayoutDashboard,'dashboard'],['Vehicle Registry','/vehicles',Truck,'vehicleRegistry'],['Plant','/plants',Factory,'plant'],['GPS Track','/gps',MapPin,'gpsTrack'],['CCTV','/cctv',Video,'cctv'],['Users','/users',Users,'users']];
  return <div className={`app-shell ${location.pathname==='/dashboard'?'dashboard-shell':''}`}>
   <AnimatePresence>{drawer&&<motion.div className="drawer-backdrop" onClick={()=>setDrawer(false)} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}/>}</AnimatePresence>
   <aside className={`sidebar ${drawer?'open':''}`}><div className="brand"><img src="/logo.png"/><strong>SIKKA FLEET</strong><AnimatedButton variant="ghost" className="drawer-close" onClick={()=>setDrawer(false)}><X/></AnimatedButton></div>
@@ -294,6 +300,7 @@ function Layout(){
     <Route path="/vehicles" element={<RoutedPage><Guard permission="vehicleRegistry"><Vehicles/></Guard></RoutedPage>}/>
     <Route path="/plants" element={<RoutedPage><Guard permission="plant"><Plants/></Guard></RoutedPage>}/>
     <Route path="/gps" element={<RoutedPage><Guard permission="gpsTrack"><Gps/></Guard></RoutedPage>}/>
+    <Route path="/cctv" element={<RoutedPage><Guard permission="cctv"><CctvPage/></Guard></RoutedPage>}/>
     <Route path="/users" element={<RoutedPage><Guard permission="users"><UsersPage/></Guard></RoutedPage>}/>
     <Route path="*" element={<Navigate to="/dashboard" replace/>}/>
    </Routes></motion.div></AnimatePresence></main>
@@ -325,8 +332,7 @@ function gpsSyncSummaryText(summary){
  return fields.length?fields.map(([label,value])=>`${label}: ${value}`).join('; '):'';
 }
 function gpsSyncStatusLabel(status){
- if(status?.lastSyncStatus==='Token error')return status.syncDelayed?'Token error - Delayed':'Token error';
- if(status?.syncDelayed)return 'Delayed';
+ if(status?.lastSyncStatus==='Token error')return 'Failed';
  return status?.lastSyncStatus||'No sync recorded';
 }
 function Dashboard(){
@@ -334,7 +340,7 @@ function Dashboard(){
  const canManage=canEdit(user,'dashboard');
  const canSync=canManage||canEdit(user,'gpsTrack');
  const canTrack=canView(user,'gpsTrack');
- const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [countdown,setCountdown]=useState('--:--:--');const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
+ const [data,setData]=useState(null);const [syncStatus,setSyncStatus]=useState(null);const [plantModal,setPlantModal]=useState(null);const [transitModal,setTransitModal]=useState(false);const [planModal,setPlanModal]=useState(null);const [planDetails,setPlanDetails]=useState(null);const [plan,setPlan]=useState({planType:'Loading',remarks:'',expectedDeparture:''});const [planSaving,setPlanSaving]=useState(false);const [plansVersion,setPlansVersion]=useState(0);
  const loadInFlight=useRef(false);const refreshQueued=useRef(false);const syncInFlight=useRef(false);const previousSyncStatus=useRef(null);
  const transitLocationBatch=useLocationBatch(transitModal,data?.transit?.rows||[]);
  const loadSyncStatus=async()=>{
@@ -380,20 +386,6 @@ function Dashboard(){
   document.addEventListener('visibilitychange',refresh);
   return()=>{window.clearInterval(interval);document.removeEventListener('visibilitychange',refresh)};
  },[]);
- useEffect(()=>{
-  const lastSuccessfulAt=Date.parse(syncStatus?.lastSuccessfulSyncAt||'');
-  if(!Number.isFinite(lastSuccessfulAt)){setCountdown('--:--:--');return}
-  const nextSyncAt=new Date(lastSuccessfulAt+30*60*1000);
-  const tick=()=>{
-   const offset=Number.isFinite(syncStatus.serverClockOffsetMs)?syncStatus.serverClockOffsetMs:0;
-   setCountdown(nextSyncAt.getTime()-Date.now()-offset<=0
-    ?'Sync due, waiting for update'
-    :formatCountdown(nextSyncAt,offset));
-  };
-  tick();
-  const interval=setInterval(tick,1000);
-  return()=>clearInterval(interval);
- },[syncStatus?.lastSuccessfulSyncAt,syncStatus?.serverClockOffsetMs]);
  const sync=async()=>{
   if(syncInFlight.current)return;
   if(syncStatus?.isSyncing){
@@ -420,8 +412,6 @@ function Dashboard(){
   }
  };
  const isSyncing=Boolean(syncStatus?.isSyncing);
- const lastSuccessfulAt=Date.parse(syncStatus?.lastSuccessfulSyncAt||'');
- const nextSyncAt=Number.isFinite(lastSuccessfulAt)?new Date(lastSuccessfulAt+30*60*1000):null;
  const openPlan=(vehicle,existingPlan=null)=>{
   setPlanModal({...vehicle,planId:existingPlan?._id||null});
   setPlan({
@@ -463,20 +453,14 @@ function Dashboard(){
   <div className="dashboard-overview">
    <div className="dashboard-title"><p className="eyebrow">Fleet operations</p><h1>Dashboard</h1></div>
    <div className="dashboard-sync-grid">
-    <article className="dashboard-info-card dashboard-next-sync">
-     <div><h2>Next sync</h2><strong role="timer">{countdown}</strong><p>{nextSyncAt?`Expected at ${fmtIst(nextSyncAt)} IST`:'No scheduled sync recorded'}</p></div>
-     <Timer aria-hidden="true"/>
-    </article>
     <article className="dashboard-info-card dashboard-sync-state">
-     <div><h2>GPS sync</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync In Progress':syncStatus?.syncDelayed?'Delayed':gpsSyncStatusLabel(syncStatus)}</strong><p>{syncStatus?.lastSyncStatus==='Token error'?syncStatus.lastError||'Check the WheelsEye API token.':'Last result from saved sync records'}</p></div>
-     <Navigation aria-hidden="true"/>
+     <div><h2>GPS data</h2><strong className="dashboard-sync-state-value" role="status">{isSyncing&&<span className="dashboard-sync-spinner" aria-hidden="true"/>}{isSyncing?'Sync in progress':gpsSyncStatusLabel(syncStatus)}</strong><p>Vehicle location data status</p></div>
     </article>
     {canSync&&<AnimatedButton variant="blue" className="dashboard-manual-sync" loading={isSyncing} disabled={isSyncing} onClick={sync} aria-label="GPS Sync">
-     {!isSyncing&&<RefreshCw size={22} aria-hidden="true"/>}<span>{isSyncing?'Syncing...':'GPS Sync'}</span>
+     {!isSyncing&&<RefreshCw size={22} aria-hidden="true"/>}<span>{isSyncing?'Syncing...':'Sync Now'}</span>
     </AnimatedButton>}
     <article className="dashboard-info-card dashboard-last-sync">
-     <div><h2>Last Sync</h2><p>{syncStatus?.lastSyncAt?fmtIst(syncStatus.lastSyncAt):'No sync recorded'}</p><p>{gpsSyncStatusLabel(syncStatus)}</p>{gpsSyncSummaryFields(syncStatus?.syncSummary).length>0&&<dl className="dashboard-sync-summary" aria-label="Last GPS synchronization results">{gpsSyncSummaryFields(syncStatus.syncSummary).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>}</div>
-     <History aria-hidden="true"/>
+     <div><h2>Last GPS update</h2><p>{syncStatus?.gpsDataLastUpdated?fmtIst(syncStatus.gpsDataLastUpdated):'No update recorded'}</p></div>
     </article>
    </div>
   </div>
@@ -844,7 +828,7 @@ function vehiclePopup(vehicle,showProvider=true){
 function vehicleMapIcon(vehicle,settings={}){
  const runningStatus=vehicle.runningStatus;
  const moving=runningStatus==='Moving';
- const stopped=runningStatus==='Stopped';
+ const stopped=runningStatus==='Stopped'||runningStatus==='Idle';
  const iconUrl=moving?settings.runningIcon:stopped?settings.stoppedIcon:null;
  return iconUrl?L.icon({iconUrl,iconSize:[38,38],iconAnchor:[19,19],popupAnchor:[0,-18]}):
   L.divIcon({className:'vehicle-marker-icon',html:`<span class="vehicle-marker ${moving?'moving':stopped?'stopped':'unknown'}"></span>`,iconSize:[30,30],iconAnchor:[15,15]});
@@ -943,7 +927,7 @@ function Gps(){
  const {user}=useAuth();
  const canManage=canEdit(user,'gpsTrack');
  const canTrack=canView(user,'gpsTrack');
- const [tab,setTab]=useState('tracking'); const [data,setData]=useState({live:[],registeredVehicles:[],summary:{},syncStatus:{}});const [selected,setSelected]=useState(null);const [search,setSearch]=useState('');const [running,setRunning]=useState('');const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
+ const [tab,setTab]=useState('tracking'); const [data,setData]=useState({live:[],registeredVehicles:[],summary:{},syncStatus:{},providerStatuses:[]});const [selected,setSelected]=useState(null);const [search,setSearch]=useState('');const [running,setRunning]=useState('');const [provider,setProvider]=useState('');const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
  const gpsLocationBatch=useLocationBatch(tab==='tracking',data.live);
  const [settings,setSettings]=useState({});const [providerSettings,setProviderSettings]=useState([]);const [runningFile,setRunningFile]=useState(null);const [stoppedFile,setStoppedFile]=useState(null);const [saving,setSaving]=useState(false);const [shareUrl,setShareUrl]=useState('');
  const [syncing,setSyncing]=useState(false);const [syncCountdown,setSyncCountdown]=useState('--:--:--');
@@ -991,12 +975,30 @@ function Gps(){
  const copyShareLink=async()=>{try{await navigator.clipboard.writeText(shareUrl);showToast('Share link copied')}catch{showToast('Copy is unavailable; select and copy the link','error')}};
  const saveIcons=async()=>{setSaving(true);const fd=new FormData();if(runningFile)fd.append('running',runningFile);if(stoppedFile)fd.append('stopped',stoppedFile);try{await axios.post('/settings/icons',fd);showToast('Icons saved');load()}catch(e){showToast(e.response?.data?.error||'Icon upload failed','error')}finally{setSaving(false)}};
  const saveProviderSettings=async setting=>{setSaving(true);try{const response=await axios.put('/gps/settings/'+setting.provider,{enabled:setting.enabled});setProviderSettings(items=>items.map(item=>item.provider===setting.provider?response.data:item));showToast(`${setting.provider} settings saved`)}catch(error){showToast(error.response?.data?.error||`${setting.provider} settings could not be saved`,'error')}finally{setSaving(false)}};
- const live=data.live.filter(v=>(!search||v.vehicleNumber.includes(search))&&(!running||(running==='running'?v.runningStatus==='Moving':v.runningStatus==='Stopped')));
+ const providerStatuses=Array.isArray(data.providerStatuses)?data.providerStatuses:[];
+ const providerHealth=['Wheelseye','FleetX'].map(name=>({
+  name,
+  count:data.live.filter(vehicle=>vehicle.provider===name).length,
+  missing:data.live.filter(vehicle=>vehicle.provider===name&&vehicle.noGpsData),
+  status:providerStatuses.find(item=>item.provider===name)||{provider:name,status:'Disconnected',message:`${name==='FleetX'?'FleetX':'WheelsEye'} has not completed a successful sync yet.`}
+ }));
+ const live=data.live.filter(v=>(!provider||v.provider===provider)&&(!search||v.vehicleNumber.includes(search))&&
+  (!running||(running==='running'?v.runningStatus==='Moving':running==='idle'?v.runningStatus==='Idle':v.runningStatus==='Stopped')));
  const syncStatus=data.syncStatus||{};
  if(pageLoading)return <Skeleton/>;
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
- return <><div className="page-head"><div><p className="eyebrow">Live operations</p><h1>GPS Track</h1></div><div className="sync-controls">{canManage&&<AnimatedButton variant="green" loading={syncing} disabled={syncing||syncStatus.isSyncing} onClick={manualSync}><RefreshCw size={17}/> Manual Sync</AnimatedButton>}<AnimatedButton variant="ghost" onClick={load}><RefreshCw size={17}/> Refresh</AnimatedButton></div></div><div className="tabs"><AnimatedButton variant={tab==='tracking'?'blue':'ghost'} onClick={()=>setTab('tracking')}>Tracking</AnimatedButton><AnimatedButton variant={tab==='history'?'blue':'ghost'} onClick={()=>setTab('history')}>History</AnimatedButton>{canManage&&<AnimatedButton variant={tab==='setting'?'blue':'ghost'} onClick={()=>setTab('setting')}>Setting</AnimatedButton>}</div>
+ return <><div className="page-head"><div><p className="eyebrow">Live operations</p><h1>GPS Track</h1></div><div className="sync-controls">{canManage&&<AnimatedButton variant="green" loading={syncing} disabled={syncing||syncStatus.isSyncing} onClick={manualSync}><RefreshCw size={17}/> Sync Now</AnimatedButton>}<AnimatedButton variant="ghost" onClick={load}><RefreshCw size={17}/> Refresh</AnimatedButton></div></div><div className="tabs"><AnimatedButton variant={tab==='tracking'?'blue':'ghost'} onClick={()=>setTab('tracking')}>Tracking</AnimatedButton><AnimatedButton variant={tab==='history'?'blue':'ghost'} onClick={()=>setTab('history')}>History</AnimatedButton>{canManage&&<AnimatedButton variant={tab==='setting'?'blue':'ghost'} onClick={()=>setTab('setting')}>Setting</AnimatedButton>}</div>
  {tab==='tracking'?<>
+ <div className="gps-provider-status-grid" aria-label="GPS provider status">
+  {providerHealth.map(item=><section className={`gps-provider-status ${item.status.status==='Error'?'has-error':''}`} key={item.name} aria-label={`${item.name} status`}>
+   <div className="gps-provider-status-heading"><h2>{item.name==='FleetX'?'FleetX':'WheelsEye'}</h2><strong>{item.count} vehicle(s){item.status.vehiclesReceived>item.count?` · ${item.status.vehiclesReceived} received`:''}</strong></div>
+   <p role={item.status.status==='Error'||item.missing.length?'alert':'status'}>{item.status.status==='Error'?item.status.message:item.status.message||item.status.status}</p>
+   {item.status.status==='Error'&&item.status.lastSuccessTime&&<small>Last successful sync: {fmtIst(item.status.lastSuccessTime)}. Existing records are marked stale where applicable.</small>}
+   {item.missing.length>0&&<p role="alert">{item.name==='FleetX'?'FleetX':'WheelsEye'} has no GPS data for registered vehicle(s): {item.missing.map(vehicle=>vehicle.vehicleNumber).join(', ')}.</p>}
+   {item.status.registrationError&&<p role="alert">{item.status.registrationError}</p>}
+   {item.status.lastAttemptTime&&<small>Last attempt: {fmtIst(item.status.lastAttemptTime)}</small>}
+  </section>)}
+ </div>
  <div className="gps-sync-status">
   <div><small>Next Sync</small><b>{syncCountdown}</b></div>
   <div><small>Last Sync Result</small><b>{gpsSyncStatusLabel(syncStatus)}</b></div>
@@ -1009,13 +1011,13 @@ function Gps(){
  <div className="gps-stats">{[['Registered',data.registeredCount||0],['Moving',data.summary?.moving||0],['Stopped',data.summary?.stopped||0],['IGN ON',data.summary?.ignitionOn||0],['IGN OFF',data.summary?.ignitionOff||0],['No GPS data',data.summary?.notResponding||0]].map(([label,value])=><div className="gps-stat" key={label}><small>{label}</small><b>{value}</b></div>)}</div>
  <div className="gps-layout"><div className="gps-map"><OpenStreetMap vehicles={live} selectedVehicleNumber={selected?.vehicleNumber} onSelect={setSelected} settings={settings}/></div>
  <div className="gps-list">
-  <div className="filters"><div className="search-box"><Search/><input placeholder="Search" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={running} onChange={e=>setRunning(e.target.value)}><option value="">Running Status</option><option value="running">Moving</option><option value="stopped">Stopped</option></select></div>
+  <div className="filters"><div className="search-box"><Search/><input placeholder="Search" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={provider} onChange={e=>setProvider(e.target.value)} aria-label="Filter by GPS provider"><option value="">All providers ({data.live.length})</option>{providerHealth.map(item=><option key={item.name} value={item.name}>{item.name==='FleetX'?'FleetX':'WheelsEye'} ({item.count})</option>)}</select><select value={running} onChange={e=>setRunning(e.target.value)}><option value="">Running Status</option><option value="running">Moving</option><option value="idle">Idle</option><option value="stopped">Stopped / Parked</option></select></div>
   <Table headers={['Vehicle','Provider','Fleet Type','Running','IGN','Speed','GPS data','Full address','Latitude','Longitude','Street / Plot','Sector','Nearest location','Distance','City / Village','District','Division','PIN Code','State','Country','Location provider','Nearby provider','Last updated','Driver',...(canTrack?['Track Now']:[]),...(canManage?['Share']:[])]} rows={live.map(v=>{
    const resolved=gpsLocationBatch.items[v.vehicleId];
    const ignition=getIgnitionStatus(v.ignitionStatus??v.ignition);
    const ignitionText=ignition==='UNKNOWN'?'N/A':ignition;
    const runningText=!v.runningStatus||v.runningStatus==='Unknown'?'N/A':v.runningStatus;
-   return [<button className="vehicle-select" onClick={()=>setSelected(v)}>{v.vehicleNumber}</button>,v.noGpsData?'No GPS data':v.provider||'N/A',v.fleetType||'-',runningText,<span className={`ignition ${ignition==='ON'?'on':ignition==='OFF'?'off':''}`}>{ignitionText}</span>,speedText(v),v.noGpsData?'No GPS data':v.stale?'Stale':'Live',<LocationText
+   return [<button className="vehicle-select" onClick={()=>setSelected(v)}>{v.vehicleNumber}</button>,v.provider==='FleetX'?'FleetX':v.provider==='Wheelseye'?'WheelsEye':v.provider||'N/A',v.fleetType||'-',runningText,<span className={`ignition ${ignition==='ON'?'on':ignition==='OFF'?'off':''}`}>{ignitionText}</span>,speedText(v),v.noGpsData?'No GPS data':v.stale?'Stale':'Live',<LocationText
     location={resolved?.location||v.location} current={resolved?.addressIsCurrent??v.addressIsCurrent}
     lat={resolved?.lat??v.lat} lng={resolved?.lng??v.lng} map={resolved?.map}
     vehicleId={v.vehicleId} loading={gpsLocationBatch.isLoading(v)}
@@ -1418,7 +1420,8 @@ function createLiveTrackingPopup({vehicleNumber,gps,canShare,onShare,onDirection
   content.appendChild(mapLink);
  }
  addLine('IGN Status',gps?.ignition==null||gps.ignition===''?'Not Available':String(gps.ignition));
- addLine('Speed',gps?.speed==null?'Not Available':String(gps.speed));
+ const displayedSpeed=speedText(gps);
+ addLine('Speed',displayedSpeed==='N/A'?'Not Available':String(displayedSpeed));
  addLine('Last GPS Update',gps?.gpsTime?fmtIst(gps.gpsTime):'Not Available');
  if(gps?.stale)addLine('GPS status','Stale - not current');
  const actions=document.createElement('div');
@@ -1456,10 +1459,45 @@ function HistoryTab({vehicles}){
  const available=vehicles.filter(v=>v.provider===provider);
  const changeProvider=value=>{setProvider(value);setVehicleNumber('');setRows([])};
  const search=async e=>{
-  e.preventDefault();setLoading(true);
+  e.preventDefault();setLoading(true);setRows([]);
   try{
-   const response=await axios.get('/history/search',{params:{provider,vehicleNumber,from:new Date(from).toISOString(),to:new Date(to).toISOString()}});
-   setRows(response.data);showToast(`${response.data.length} history record(s) loaded`);
+   const rangeStart=new Date(from),rangeEnd=new Date(to);
+   let results;
+   if(provider==='FleetX'){
+    const ranges=[];
+    let dayStart=Date.UTC(rangeStart.getUTCFullYear(),rangeStart.getUTCMonth(),rangeStart.getUTCDate());
+    while(dayStart<=rangeEnd.getTime()){
+     const nextDay=dayStart+24*60*60*1000;
+     ranges.push({
+      from:new Date(Math.max(rangeStart.getTime(),dayStart)).toISOString(),
+      to:new Date(Math.min(rangeEnd.getTime(),nextDay-1)).toISOString()
+     });
+     dayStart=nextDay;
+    }
+    results=new Array(ranges.length);
+    let nextRange=0;
+    const worker=async()=>{
+     while(nextRange<ranges.length){
+      const index=nextRange++;
+      const response=await axios.get('/history/search',{params:{
+       provider,vehicleNumber,...ranges[index]
+      }});
+      results[index]=response.data;
+     }
+    };
+    await Promise.all(Array.from({length:Math.min(4,ranges.length)},worker));
+    const combined=new Map();
+    for(const row of results.flat()){
+     combined.set(`${row.vehicleNumber}:${new Date(row.gpsTime).getTime()}`,row);
+    }
+    results=[...combined.values()].sort((a,b)=>new Date(a.gpsTime)-new Date(b.gpsTime));
+   }else{
+    const response=await axios.get('/history/search',{params:{
+     provider,vehicleNumber,from:rangeStart.toISOString(),to:rangeEnd.toISOString()
+    }});
+    results=response.data;
+   }
+   setRows(results);showToast(`${results.length} history record(s) loaded`);
   }catch(error){showToast(error.response?.data?.error||'History request failed','error')}
   finally{setLoading(false)}
  };
@@ -1481,7 +1519,7 @@ function HistoryTab({vehicles}){
   </form>
   <div className="history-map"><OpenStreetMap vehicles={rows} showRoute/></div>
   <div className="history-actions"><AnimatedButton variant="green" onClick={exportCsv} disabled={!rows.length}>Export Excel (CSV)</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>window.print()} disabled={!rows.length}>Print / Save PDF</AnimatedButton></div>
-  <Table headers={['GPS time','Vehicle','Provider','Readable Location','Latitude','Longitude','Speed','IGN','Driver']} rows={rows.map(r=>[fmt(r.gpsTime),r.vehicleNumber,r.provider,<LocationText location={r.location} current={r.addressIsCurrent} lat={r.lat} lng={r.lng}/>,formatCoordinate(r.lat),formatCoordinate(r.lng),r.speed??'N/A',r.ignition??'N/A',r.driverName||'-'])}/>
+  <Table headers={['GPS time','Vehicle','Provider','Readable Location','Latitude','Longitude','Speed','IGN','Driver']} rows={rows.map(r=>[fmt(r.gpsTime),r.vehicleNumber,r.provider==='FleetX'?'FleetX':r.provider==='Wheelseye'?'WheelsEye':r.provider,<LocationText location={r.location} current={r.addressIsCurrent} lat={r.lat} lng={r.lng}/>,formatCoordinate(r.lat),formatCoordinate(r.lng),speedText(r),ignitionText(r.ignitionStatus??r.ignition),r.driverName||'-'])}/>
  </section>
 }
 function IconUploader({title,file,setFile,preview}){return <div className="icon-card"><h3>{title}</h3><label className="upload-zone">{file?<img src={URL.createObjectURL(file)} alt="preview"/>:preview?<img src={preview} alt="preview"/>:<Truck/>}<input type="file" accept=".png,.svg,.webp" onChange={e=>setFile(e.target.files[0])}/></label><small>PNG, SVG or WebP - maximum 1 MB</small></div>}
@@ -1999,6 +2037,19 @@ function AuthProvider({children}){
  const [authError,setAuthError]=useState(null);
  const [deferred,setDeferred]=useState(null);
  const [offlineInstall,setOfflineInstall]=useState(false);
+ const installApp=async()=>{
+  if(!deferred)return;
+  try{
+   await deferred.prompt();
+   await deferred.userChoice;
+  }catch(error){
+   console.error('Unable to show the app installation prompt',error);
+   showToast('Unable to start installation. Try Chrome menu > Install app.','error');
+  }finally{
+   setDeferred(null);
+   setOfflineInstall(false);
+  }
+ };
  const restore=useCallback(async()=>{
   setAuthLoading(true);
   setAuthError(null);
@@ -2021,12 +2072,24 @@ function AuthProvider({children}){
  useEffect(()=>{
   const sessionExpired=()=>{setUser(null);setAuthError(null);setAuthLoading(false)};
   window.addEventListener('auth-session-expired',sessionExpired);
-  const prompt=e=>{e.preventDefault();setDeferred(e);setOfflineInstall(true)};
+  const prompt=e=>{
+   e.preventDefault();
+   if(window.matchMedia?.('(display-mode: standalone)').matches||window.navigator.standalone===true)return;
+   setDeferred(e);
+   setOfflineInstall(true);
+  };
+  const installed=()=>{
+   setDeferred(null);
+   setOfflineInstall(false);
+   showToast('Sikka Fleet installed');
+  };
   window.addEventListener('beforeinstallprompt',prompt);
+  window.addEventListener('appinstalled',installed);
   restore();
   return()=>{
    window.removeEventListener('auth-session-expired',sessionExpired);
    window.removeEventListener('beforeinstallprompt',prompt);
+   window.removeEventListener('appinstalled',installed);
   };
  },[restore]);
  const login=async(username,password)=>{
@@ -2038,7 +2101,7 @@ function AuthProvider({children}){
  };
  const logout=async()=>{try{await axios.post('/auth/logout')}finally{setUser(null)}};
  return <Auth.Provider value={{user,login,logout,authLoading,authError,retryAuth:restore}}>{children}
-  {offlineInstall&&<div className="install-banner"><b>Install Sikka Fleet</b><AnimatedButton variant="blue" onClick={async()=>{if(deferred){await deferred.prompt();setDeferred(null);setOfflineInstall(false)}else showToast('Use Share > Add to Home Screen on iPhone')}}>Install App</AnimatedButton></div>}
+  {offlineInstall&&<div className="install-banner"><b>Install Sikka Fleet</b><AnimatedButton variant="blue" onClick={installApp}>Install App</AnimatedButton></div>}
  </Auth.Provider>;
 }
 
