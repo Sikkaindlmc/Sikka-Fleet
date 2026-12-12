@@ -1,12 +1,13 @@
 import React,{createContext,useCallback,useContext,useEffect,useRef,useState,Suspense} from 'react';
 import {BrowserRouter,Routes,Route,Navigate,useNavigate,useLocation,useParams} from 'react-router-dom';
-import {motion,AnimatePresence} from 'framer-motion';
+import {motion,AnimatePresence,useReducedMotion} from 'framer-motion';
 import {createPortal} from 'react-dom';
 import {LayoutDashboard,Truck,Factory,MapPin,Users,Video,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,MapPinned,ChevronRight,AlertTriangle,Copy,LocateFixed,Maximize2,Minimize2} from 'lucide-react';
 import axios from 'axios';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import './index.css';
+import './login.css';
 import './dashboard.css';
 import {getIgnitionCounts,getIgnitionStatus} from './dashboardMetrics.js';
 import './permissions.css';
@@ -267,16 +268,122 @@ function Toasts(){
 }
 
 function Login(){
- const {login}=useAuth();const [username,setUsername]=useState('');const [password,setPassword]=useState('');const [show,setShow]=useState(false);const [loading,setLoading]=useState(false);const [shake,setShake]=useState(false);
- const submit=async()=>{setLoading(true);try{await login(username,password)}catch(e){setShake(true);setTimeout(()=>setShake(false),500);showToast(e.response?.data?.error||(e.response?.status===429?'Too many login attempts. Please wait 15 minutes before trying again.':e.isApiResponseError||!e.response||e.response.status>=500?'Cannot reach server':'Login failed'),'error')}finally{setLoading(false)}};
- return <main className="login-page">
-  <div className="login-orb orb-a"/><div className="login-orb orb-b"/>
-  <motion.div className="login-brand" initial={{scale:.7,opacity:0}} animate={{scale:1,opacity:1}} transition={{duration:.7}}><motion.img src="/logo.png" alt="Sikka Fleet" animate={{filter:['drop-shadow(0 0 0 rgba(96,165,250,0)','drop-shadow(0 0 16px rgba(96,165,250,.8))','drop-shadow(0 0 0 rgba(96,165,250,0)']}} transition={{duration:2.5,repeat:Infinity}}/><h1>{'Welcome to Sikka Fleet'.split(' ').map((w,i)=><motion.span key={i} initial={{opacity:0,y:12}} animate={{opacity:1,y:0}} transition={{delay:.35+i*.12}}>{w}&nbsp;</motion.span>)}</h1></motion.div>
-  <motion.form onSubmit={e=>{e.preventDefault();submit()}} className={`login-card ${shake?'shake':''}`} initial={{y:60,opacity:0}} animate={{y:0,opacity:1}}>
-   <label>Username<div className="input-wrap"><input value={username} onChange={e=>setUsername(e.target.value)} autoComplete="username"/></div></label>
-   <label>Password<div className="input-wrap"><input type={show?'text':'password'} value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password"/><button type="button" onClick={()=>setShow(!show)}>{show?<EyeOff size={18}/>:<Eye size={18}/>}</button></div></label>
-   <div className="login-actions"><AnimatedButton variant="red" onClick={()=>{setUsername('');setPassword('')}}>Cancel</AnimatedButton><AnimatedButton variant="green" type="submit" loading={loading}>Login Now</AnimatedButton></div>
-  </motion.form>
+ const {login}=useAuth();
+ const [username,setUsername]=useState('');
+ const [password,setPassword]=useState('');
+ const [show,setShow]=useState(false);
+ const [loading,setLoading]=useState(false);
+ const [shake,setShake]=useState(false);
+ const [lampOn,setLampOn]=useState(false);
+ const [lightIndex,setLightIndex]=useState(-1);
+ const [hue,setHue]=useState(45);
+ const [pulling,setPulling]=useState(false);
+ const [fieldErrors,setFieldErrors]=useState({});
+ const [loginError,setLoginError]=useState('');
+ const pullTimer=useRef(null);
+ const reducedMotion=useReducedMotion();
+ const hues=[45,182,345,150,220];
+ useEffect(()=>()=>{if(pullTimer.current)clearTimeout(pullTimer.current)},[]);
+ const pullCord=()=>{
+  if(pullTimer.current)clearTimeout(pullTimer.current);
+  setPulling(true);
+  pullTimer.current=setTimeout(()=>{setPulling(false);pullTimer.current=null},170);
+  if(lampOn&&lightIndex===hues.length-1){
+   setLampOn(false);
+   setLightIndex(-1);
+   setHue(hues[0]);
+   return;
+  }
+  const nextIndex=lampOn?lightIndex+1:0;
+  setLightIndex(nextIndex);
+  setHue(hues[nextIndex]);
+  setLampOn(true);
+ };
+ const submit=async event=>{
+  event.preventDefault();
+  if(loading)return;
+  const nextErrors={};
+  if(!username.trim())nextErrors.username='Enter your email address or username.';
+  if(!password)nextErrors.password='Enter your password.';
+  setFieldErrors(nextErrors);
+  setLoginError('');
+  if(Object.keys(nextErrors).length)return;
+  setLoading(true);
+  try{await login(username,password)}
+  catch(e){
+   setShake(true);
+   setTimeout(()=>setShake(false),500);
+   const message=e.response?.data?.error||(e.response?.status===429?'Too many login attempts. Please wait 15 minutes before trying again.':e.isApiResponseError||!e.response||e.response.status>=500?'Cannot reach server':'Login failed');
+   setLoginError(message);
+   showToast(message,'error');
+  }finally{setLoading(false)}
+ };
+ const clearFieldError=field=>{
+  setFieldErrors(errors=>({...errors,[field]:''}));
+  setLoginError('');
+ };
+ return <main className="login-page lamp-login" style={{'--h':hue}}>
+  <header className="login-brand">
+   <img src="/logo.png" alt="Sikka Fleet logo"/>
+   <div className="login-brand-copy"><h1>Sikka Fleet</h1><p>Fleet monitoring</p></div>
+  </header>
+  <section className={`login-stage ${lampOn?'is-lit':''}`} aria-label="Sikka Fleet sign in">
+   <div className={`light-beam ${lampOn?'is-visible':''}`} aria-hidden="true"/>
+   <div className={`lamp-scene ${pulling?'is-pulling':''}`}>
+    <div className={`lamp-glow ${lampOn?'is-visible':''}`} aria-hidden="true"/>
+    <svg className="desk-lamp" viewBox="0 0 320 360" role="img" aria-label="Desk lamp">
+     <defs>
+      <linearGradient id="lampMetal" x1="0" x2="1" y1="0" y2="1">
+       <stop offset="0" stopColor="#747985"/><stop offset=".48" stopColor="#343842"/><stop offset="1" stopColor="#1f2229"/>
+      </linearGradient>
+      <linearGradient id="lampShade" x1="0" x2="0" y1="0" y2="1">
+       <stop offset="0" stopColor="#424650"/><stop offset="1" stopColor="#252831"/>
+      </linearGradient>
+     </defs>
+     <ellipse cx="160" cy="320" rx="77" ry="19" fill="#14161c" stroke="#525762" strokeWidth="2"/>
+     <ellipse cx="160" cy="315" rx="56" ry="10" fill="url(#lampMetal)"/>
+     <path d="M157 306 194 228" fill="none" stroke="#17191f" strokeWidth="19" strokeLinecap="round"/>
+     <path d="M157 306 194 228" fill="none" stroke="url(#lampMetal)" strokeWidth="13" strokeLinecap="round"/>
+     <path d="m194 228-43-91" fill="none" stroke="#17191f" strokeWidth="18" strokeLinecap="round"/>
+     <path d="m194 228-43-91" fill="none" stroke="url(#lampMetal)" strokeWidth="12" strokeLinecap="round"/>
+     <circle cx="194" cy="228" r="13" fill="#323640" stroke="#777d89" strokeWidth="3"/>
+     <circle cx="194" cy="228" r="4" fill="#17191f"/>
+     <path d="M96 115c7-32 31-50 67-50s60 18 67 50l13 22c-48 18-112 18-160 0z" fill="url(#lampShade)" stroke="#858a95" strokeWidth="2"/>
+     <path d="M96 115c45 13 89 13 134 0" fill="none" stroke="#a1a5ad" strokeWidth="3"/>
+     <path className="lamp-rim" d="M83 138c49 17 111 17 160 0" fill="none" stroke="#777d89" strokeWidth="7" strokeLinecap="round"/>
+     <path d="M99 134c40 11 81 11 120 0" fill="none" stroke="#191b21" strokeWidth="4"/>
+     <g className="lamp-cord-control" role="button" tabIndex={0} aria-pressed={lampOn} aria-label={lampOn?'Pull the cord to change the light colour or turn it off':'Pull the cord to turn on the lamp'} onClick={pullCord} onKeyDown={event=>{if(event.key==='Enter'||event.key===' '){event.preventDefault();pullCord()}}}>
+      <path className="lamp-cord-line" d="m233 127 8 34" fill="none" stroke="#c4c7cc" strokeWidth="2"/>
+      <g className="lamp-pull-knob">
+       <circle className="cord-hit-target" cx="242" cy="166" r="22" fill="transparent"/>
+       <circle className="cord-knob" cx="242" cy="166" r="8" fill="#d7d9de" stroke="#858a95" strokeWidth="2"/>
+       <circle cx="239" cy="163" r="2" fill="#fff" opacity=".8"/>
+      </g>
+     </g>
+    </svg>
+    {!lampOn&&<p className="lamp-hint">Pull the cord</p>}
+   </div>
+   {lampOn&&<motion.form onSubmit={submit} noValidate className={`login-card ${shake?'shake':''}`} initial={reducedMotion?false:{opacity:0,y:18}} animate={{opacity:1,y:0}} transition={{duration:reducedMotion?0:.35,ease:'easeOut'}}>
+     <div className="login-card-accent" aria-hidden="true"/>
+     <h2>Welcome</h2>
+     <p className="login-intro">Log in to continue to Sikka Fleet</p>
+     <label className="login-field" htmlFor="login-username">Email/Username
+      <input id="login-username" type="text" value={username} onChange={event=>{setUsername(event.target.value);clearFieldError('username')}} autoComplete="username" autoCapitalize="none" spellCheck="false" aria-invalid={Boolean(fieldErrors.username)} aria-describedby={fieldErrors.username?'username-error':undefined}/>
+      {fieldErrors.username&&<span className="login-field-error" id="username-error">{fieldErrors.username}</span>}
+     </label>
+     <label className="login-field" htmlFor="login-password">Password
+      <span className="login-password-wrap">
+       <input id="login-password" type={show?'text':'password'} value={password} onChange={event=>{setPassword(event.target.value);clearFieldError('password')}} autoComplete="current-password" aria-invalid={Boolean(fieldErrors.password)} aria-describedby={fieldErrors.password?'password-error':undefined}/>
+       <button className="login-show-password" type="button" onClick={()=>setShow(!show)} aria-label={show?'Hide password':'Show password'}>{show?<EyeOff size={19}/>:<Eye size={19}/>}</button>
+      </span>
+      {fieldErrors.password&&<span className="login-field-error" id="password-error">{fieldErrors.password}</span>}
+     </label>
+     <label className="remember-me"><input type="checkbox"/> <span>Remember me</span></label>
+     {loginError&&<p className="login-server-error" role="alert">{loginError}</p>}
+     <button className="login-submit" type="submit" disabled={loading}>{loading?'Logging in…':'Log in'}</button>
+     <p className="login-help">Need access? Contact your administrator.</p>
+    </motion.form>}
+  </section>
  </main>
 }
 
