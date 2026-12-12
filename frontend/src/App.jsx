@@ -15,6 +15,8 @@ import './chat.css';
 import './gps.css';
 import './error.css';
 import CctvPage from './CctvPage.jsx';
+import {VehicleDocTab,DriverRegisterTab,NotificationBell} from './vehicleRegistryExtensions.jsx';
+import {normalizeVehicleRegistrationInput,validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR} from './vehicleRegistration.js';
 import {getErrorMessage,isGpsSyncSuccessful,isRecordResponse,normalizeDashboardData} from './errorHandling.js';
 
 const API_BASE_URL=String(import.meta.env.VITE_API_BASE_URL||'/api').trim().replace(/\/+$/,'');
@@ -401,7 +403,7 @@ function Layout(){
   <aside className={`sidebar ${drawer?'open':''}`}><div className="brand"><img src="/logo.png"/><strong>SIKKA FLEET</strong><AnimatedButton variant="ghost" className="drawer-close" onClick={()=>setDrawer(false)}><X/></AnimatedButton></div>
    <nav>{links.map(([name,to,Icon,key])=>canView(user,key)&&<NavLink key={name} to={to} name={name} icon={Icon} onClick={()=>setDrawer(false)}/>)}</nav>
   </aside>
-  <div className="workspace"><header className="topbar"><AnimatedButton variant="ghost" className="hamburger" onClick={()=>setDrawer(true)}><Menu/></AnimatedButton><div className="top-actions"><AnimatedButton variant="ghost" onClick={()=>setDark(!dark)}>{dark?<Sun size={18}/>:<Moon size={18}/>}</AnimatedButton>{canView(user,'sikkaAi')&&<AnimatedButton variant="orange" onClick={()=>setAi(true)}><Bot size={18}/> Sikka AI</AnimatedButton>}<span className="user-name">{user?.fullName||user?.username||'User'}</span><AnimatedButton variant="red" onClick={logout}><LogOut size={18}/> Logout</AnimatedButton></div></header>
+  <div className="workspace"><header className="topbar"><AnimatedButton variant="ghost" className="hamburger" onClick={()=>setDrawer(true)}><Menu/></AnimatedButton><div className="top-actions"><NotificationBell Modal={Modal} AnimatedButton={AnimatedButton} locationKey={location.pathname} hasVehicleRegistryView={canView(user,'vehicleRegistry')}/><AnimatedButton variant="ghost" onClick={()=>setDark(!dark)}>{dark?<Sun size={18}/>:<Moon size={18}/>}</AnimatedButton>{canView(user,'sikkaAi')&&<AnimatedButton variant="orange" onClick={()=>setAi(true)}><Bot size={18}/> Sikka AI</AnimatedButton>}<span className="user-name">{user?.fullName||user?.username||'User'}</span><AnimatedButton variant="red" onClick={logout}><LogOut size={18}/> Logout</AnimatedButton></div></header>
    <main className="content"><AnimatePresence mode="wait"><motion.div key={location.pathname} initial={{opacity:0,x:18}} animate={{opacity:1,x:0}} exit={{opacity:0,x:-18}} transition={{duration:.22}}><Routes>
     <Route path="/dashboard" element={<RoutedPage><Guard permission="dashboard"><Dashboard/></Guard></RoutedPage>}/>
     <Route path="/vehicles" element={<RoutedPage><Guard permission="vehicleRegistry"><Vehicles/></Guard></RoutedPage>}/>
@@ -767,23 +769,28 @@ function Skeleton(){return <div className="skeleton-grid">{[1,2,3,4].map(i=><mot
 function Vehicles(){
  const {user}=useAuth();
  const canManage=canEdit(user,'vehicleRegistry');
+ const [activeTab,setActiveTab]=useState('registry');
  const [data,setData]=useState({items:[],total:0,page:1,pages:1});const [search,setSearch]=useState('');const [status,setStatus]=useState('');const [fleet,setFleet]=useState('');const [provider,setProvider]=useState('');const [modal,setModal]=useState(false);const [edit,setEdit]=useState(null);const [deleteTarget,setDeleteTarget]=useState(null);const [deleting,setDeleting]=useState(false);const [unreg,setUnreg]=useState([]);const [form,setForm]=useState({vehicleNumber:'',fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});const [saving,setSaving]=useState(false);const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
  const load=async()=>{setPageLoading(true);try{const r=await axios.get('/vehicles',{params:{search,status,fleetType:fleet,provider,page:data.page,limit:20}});setData(r.data);const u=await axios.get('/unregistered');setUnreg(u.data);setPageError(null)}catch(e){setPageError(e);showToast('Failed to load vehicles','error')}finally{setPageLoading(false)}};
  useEffect(()=>{load()},[status,fleet,provider,data.page]);useEffect(()=>{const t=setTimeout(()=>load(),300);return()=>clearTimeout(t)},[search]);
  const open=(v=null)=>{setEdit(v);setForm(v?{vehicleNumber:v.vehicleNumber,fleetType:v.fleetType,gpsLink:v.gpsProviderDisplay==='No GPS provider'?'':v.gpsProviderDisplay,status:v.status}:{vehicleNumber:'',fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});setModal(true)};
- const save=async()=>{setSaving(true);try{const payload={...form};if(edit&&!payload.gpsLink)delete payload.gpsLink;if(edit)await axios.put('/vehicles/'+edit._id,payload);else await axios.post('/vehicles',payload);showToast(edit?'Vehicle updated':'Vehicle added');setModal(false);load()}catch(e){showToast(e.response?.data?.error||'Save failed','error')}finally{setSaving(false)}};
+ const save=async()=>{if(edit&&form.vehicleNumber===edit.vehicleNumber){ }else{const check=validateVehicleRegistration(form.vehicleNumber);if(!check.valid){showToast(VEHICLE_REGISTRATION_ERROR,'error');return;}}setSaving(true);try{const payload={...form};payload.vehicleNumber=normalizeVehicleRegistrationInput(form.vehicleNumber).replace(/-/g,'');if(edit&&!payload.gpsLink)delete payload.gpsLink;if(edit)await axios.put('/vehicles/'+edit._id,payload);else await axios.post('/vehicles',payload);showToast(edit?'Vehicle updated':'Vehicle added');setModal(false);load()}catch(e){showToast(e.response?.data?.error||'Save failed','error')}finally{setSaving(false)}};
  const syncVehicle=async vehicle=>{try{const result=await axios.post('/vehicles/'+vehicle._id+'/sync'); showToast(result.data.success?`GPS sync successful for ${vehicle.vehicleNumber}`:`GPS sync failed for ${vehicle.vehicleNumber}`,result.data.success?'success':'error');await load()}catch(error){showToast(error.response?.data?.error||'Vehicle GPS sync failed','error')}};
  const remove=v=>setDeleteTarget(v);
  const confirmRemove=async()=>{if(!deleteTarget||deleting)return;setDeleting(true);try{await axios.delete('/vehicles/'+deleteTarget._id);showToast('Vehicle deleted');setDeleteTarget(null);await load()}catch(e){showToast(e.response?.data?.error||'Delete failed','error')}finally{setDeleting(false)}};
  if(pageLoading)return <Skeleton/>;
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
- return <><div className="page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Registry</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add New Vehicle</AnimatedButton>}</div>
+ return <><div className="tabs"><AnimatedButton variant={activeTab==='registry'?'blue':'ghost'} onClick={()=>setActiveTab('registry')}>Vehicle Registry</AnimatedButton><AnimatedButton variant={activeTab==='documents'?'blue':'ghost'} onClick={()=>setActiveTab('documents')}>Vehicle Doc</AnimatedButton><AnimatedButton variant={activeTab==='drivers'?'blue':'ghost'} onClick={()=>setActiveTab('drivers')}>Driver Register</AnimatedButton></div>
+ {activeTab==='registry'&&<><div className="page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Registry</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add New Vehicle</AnimatedButton>}</div>
  {canManage&&!!unreg.length&&<div className="unregistered"><b>Unregistered GPS vehicle(s)</b>{unreg.slice(0,5).map(v=><button key={`${v.provider}-${v.vehicleNumber}`} onClick={()=>{setEdit(null);setForm({vehicleNumber:v.vehicleNumber,fleetType:'Own Fleet',gpsLink:v.provider,status:'Active'});setModal(true)}}>{v.vehicleNumber} ({v.provider}) <Plus size={14}/></button>)}</div>}
  <div className="filters"><div className="search-box"><Search/><input placeholder="Search vehicle" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={fleet} onChange={e=>setFleet(e.target.value)}><option value="">Fleet Type</option><option>Own Fleet</option><option>Contract Fleet</option></select><select value={provider} onChange={e=>setProvider(e.target.value)}><option value="">GPS Provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">Status</option><option>Active</option><option>Inactive</option></select></div>
  <Table headers={['Vehicle Number','Fleet Type','GPS Link','Driver','Mobile','Plant','Status','Last GPS time',...(canManage?['']:[])]} rows={data.items.map(v=>[v.vehicleNumber,v.fleetType,v.gpsProviderDisplay||'No GPS provider',v.driver||'-',v.mobile||'-',v.plant||'-',<span className={`badge ${v.status.toLowerCase()}`}>{v.status}</span>,fmt(v.lastGps),...(canManage?[<div className="row-actions"><AnimatedButton variant="orange" onClick={()=>syncVehicle(v)} disabled={v.gpsProviderDisplay==='No GPS provider'}>Sync GPS</AnimatedButton><AnimatedButton variant="blue" onClick={()=>open(v)}><Edit3 size={16}/></AnimatedButton><AnimatedButton variant="red" onClick={()=>remove(v)}><Trash2 size={16}/></AnimatedButton></div>]:[])])}/>
  <div className="pagination"><AnimatedButton variant="ghost" disabled={data.page<=1} onClick={()=>setData({...data,page:data.page-1})}>Previous</AnimatedButton><span>Page {data.page} of {data.pages||1}</span><AnimatedButton variant="ghost" disabled={data.page>=data.pages} onClick={()=>setData({...data,page:data.page+1})}>Next</AnimatedButton></div>
- <Modal open={modal} onClose={()=>setModal(false)} title={edit?'Edit Vehicle':'Add New Vehicle'} disableClose={saving}><div className="form-grid"><label>Vehicle Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:e.target.value.toUpperCase()})}/></label><label>Fleet Type<select value={form.fleetType} onChange={e=>setForm({...form,fleetType:e.target.value})}><option>Own Fleet</option><option>Contract Fleet</option></select></label><label>GPS Provider<select value={form.gpsLink} onChange={e=>setForm({...form,gpsLink:e.target.value})}><option value="" disabled>No GPS provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select></label><label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}><option>Active</option><option>Inactive</option></select></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div></Modal>
- <Modal open={Boolean(deleteTarget)} onClose={()=>{if(!deleting)setDeleteTarget(null)}} title="Delete Vehicle" disableClose={deleting}><p>Delete vehicle <b>{deleteTarget?.vehicleNumber}</b>? This action cannot be undone.</p><div className="modal-actions"><AnimatedButton variant="red" loading={deleting} onClick={confirmRemove}>Delete Vehicle</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>setDeleteTarget(null)} disabled={deleting}>Cancel</AnimatedButton></div></Modal></>
+ <Modal open={modal} onClose={()=>setModal(false)} title={edit?'Edit Vehicle':'Add New Vehicle'} disableClose={saving}><div className="form-grid"><label>Vehicle Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeVehicleRegistrationInput(e.target.value)})}/></label><label>Fleet Type<select value={form.fleetType} onChange={e=>setForm({...form,fleetType:e.target.value})}><option>Own Fleet</option><option>Contract Fleet</option></select></label><label>GPS Provider<select value={form.gpsLink} onChange={e=>setForm({...form,gpsLink:e.target.value})}><option value="" disabled>No GPS provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select></label><label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}><option>Active</option><option>Inactive</option></select></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div></Modal>
+ <Modal open={Boolean(deleteTarget)} onClose={()=>{if(!deleting)setDeleteTarget(null)}} title="Delete Vehicle" disableClose={deleting}><p>Delete vehicle <b>{deleteTarget?.vehicleNumber}</b>? This action cannot be undone.</p><div className="modal-actions"><AnimatedButton variant="red" loading={deleting} onClick={confirmRemove}>Delete Vehicle</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>setDeleteTarget(null)} disabled={deleting}>Cancel</AnimatedButton></div></Modal></>}
+ {activeTab==='documents'&&<VehicleDocTab user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table}/>}
+ {activeTab==='drivers'&&<DriverRegisterTab user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table}/>}
+ </>
 }
 
 function Plants(){
@@ -2096,6 +2103,37 @@ function ChatMessage({message,onAskAgain,onLoadMoreHistory,loadingMoreHistory=fa
     {rows.map((row,index)=><div className="chat-history-result" key={`${row.vehicleNumber}-${index}`}><strong>{row.vehicleNumber} · {row.plantName}</strong><span>{formatChatDate(row.exitTime)}</span></div>)}
    </div>}
    {answer.type==='plantDetails'&&<div className="chat-answer-card"><b>{answer.plantName}</b><span>{answer.address||chatText(language,'Address not recorded','पता दर्ज नहीं')}</span><span>{chatText(language,'Radius','रेडियस')}: {answer.radius} m</span></div>}
+   {answer.type==='vehicleDocuments'&&<div className="chat-answer-card">
+    <b>{answer.vehicleNumber}</b>
+    {answer.showVehicleIdentity&&<span>Chassis Number: {answer.chassisNumber} · Engine Number: {answer.engineNumber}</span>}
+    <div className="chat-answer-table">{(answer.certificates||[]).map(certificate=><div className="chat-answer-row" key={certificate.type}>
+     <strong>{certificate.name}</strong>
+     <span>Number: {certificate.added?certificate.number||'Not added':'Not added'}</span>
+     <span>Valid From: {certificate.validFrom} · Valid To: {certificate.validTo}</span>
+     <span>{certificate.status}{certificate.remainingText&&certificate.added?` · ${certificate.remainingText}`:''}</span>
+     {certificate.added&&certificate.viewUrl&&<a href={certificate.viewUrl} target="_blank" rel="noreferrer">View certificate</a>}
+     {certificate.olderVersions>0&&<span>{certificate.olderVersions} older version(s) also available in history.</span>}
+    </div>)}</div>
+   </div>}
+   {answer.type==='driverLicenceDetails'&&(answer.drivers||[]).map((driver,index)=><div className="chat-answer-card" key={`${driver.fullName}-${index}`}>
+    <b>{driver.fullName}</b>
+    <span>DOB: {driver.dob} · Driving Licence Number: {driver.drivingLicenceNumber}</span>
+    <span>Licensing Authority: {driver.licensingAuthority}</span>
+    <div className="chat-answer-table">{driver.licences.map(licence=><div className="chat-answer-row" key={licence.type}>
+     <strong>{licence.name}</strong>
+     <span>Valid From: {licence.validFrom} · Valid To: {licence.validTo}</span>
+     <span>{licence.status} · {licence.remainingText}</span>
+     {licence.viewUrl&&<a href={licence.viewUrl} target="_blank" rel="noreferrer">View licence</a>}
+     {licence.olderVersions>0&&<span>{licence.olderVersions} older version(s) also available in history.</span>}
+    </div>)}</div>
+   </div>)}
+   {answer.type==='registryExpiryList'&&answer.rows?.length>0&&<div className="chat-answer-card">
+    <div className="chat-answer-table">{answer.rows.map((row,index)=><div className="chat-answer-row" key={`${row.targetType}-${row.targetName}-${row.certificateType}-${index}`}>
+     <strong>{row.targetType==='vehicle'?'Vehicle':'Driver'} {row.targetName} · {row.certificateType}</strong>
+     <span>Valid To: {row.validTo}</span>
+     <span className={`valid-status ${row.color}`}>{row.status} · {row.remainingText}</span>
+    </div>)}</div>
+   </div>}
    {answer.type==='plans'&&rows.length>0&&<div className="chat-answer-table chat-history-results">
     {rows.map((row,index)=><div className="chat-history-result" key={`${row.vehicleNumber}-${index}`}><strong>{row.vehicleNumber} · {row.planType} · {row.plantName}</strong><span>{row.remarks}</span><span>{row.expectedDeparture?formatChatDate(row.expectedDeparture):''}</span></div>)}
    </div>}

@@ -8,6 +8,7 @@ const {getActivePlanExpiryFilter}=require('./planExpiry');
 const {getPlantRadiusMeters}=require('./plantGeofence');
 const {GPS_PROVIDERS,vehicleGpsProviders,primaryGpsProvider}=require('./gpsProviders');
 const {normalizeIgnitionStatus}=require('./gpsProviderData');
+const {normalizeVehicleRegistration,validateVehicleRegistration}=require('./vehicleRegistration');
 
 const DAY_MS=24*60*60*1000;
 const CHAT_TTL_MS=7*DAY_MS;
@@ -23,6 +24,12 @@ const MONTH_PATTERN='january|february|march|april|may|june|july|august|september
 const HINDI_WORDS=[
  [/गाड़ियों|गाड़ियां|गाड़ियाँ|गाड़ी|गाड़ी|गाड़ियां/gu,' gaadi '],
  [/वाहनों|वाहन/gu,' vehicle '],
+ [/दस्तावेज़|दस्तावेज/gu,' documents '],
+ [/बीमा/gu,' insurance '],
+ [/फिटनेस/gu,' fitness '],
+ [/परमिट/gu,' permit '],
+ [/लाइसेंस|लाइसेन्स/gu,' licence '],
+ [/समाप्त|एक्सपायर/gu,' expire '],
  [/प्लांट|संयंत्र|कारखाना/gu,' plant '],
  [/आज/gu,' aaj '],
  [/परसों|परसो/gu,' parso '],
@@ -60,7 +67,7 @@ function detectLanguage(value,previousLanguage){
  const text=String(value||'');
  if(/[\u0900-\u097f]/u.test(text))return 'hi';
  const query=normalizeText(text);
- if(/\b(aaj|kal|parso|gadi|gaadi|kahan|kitni|kitne|kaun|hai|mein|bahar|gaya|gayi|gaye|pichle|pichhli|tha|thi|sabhi|se|tak)\b/.test(query))return 'hi';
+ if(/\b(aaj|kal|parso|gadi|gaadi|kahan|kitni|kitne|kaun|hai|hain|mein|bahar|gaya|gayi|gaye|pichle|pichhli|tha|thi|sabhi|se|tak|kab|hogi|hoga|kya)\b/.test(query))return 'hi';
  if(/\b(how|what|where|when|who|vehicles?|available|availability|location|history|outside|today|yesterday|show|list|count|plant)\b/.test(query))return 'en';
  return previousLanguage==='hi'?'hi':'en';
 }
@@ -568,12 +575,239 @@ function accessDenied(language,source){
  const labels={
   dashboard:localized(language,'Dashboard plant data','डैशबोर्ड प्लांट डेटा'),
   gpsTrack:localized(language,'GPS Track data','GPS Track डेटा'),
-  plant:localized(language,'Plant data','प्लांट डेटा')
+  plant:localized(language,'Plant data','प्लांट डेटा'),
+  vehicleRegistry:localized(language,'Vehicle Registry documents and licences','Vehicle Registry के दस्तावेज़ और लाइसेंस')
  };
  return answerText(
   localized(language,`You do not have permission to access ${labels[source]}.`,`आपको ${labels[source]} देखने की अनुमति नहीं है।`),
   'forbidden',{},language
  );
+}
+
+const VEHICLE_CERTIFICATE_TYPES=[
+ {field:'registration',name:'Registration Certificate'},
+ {field:'insurance',name:'Insurance Certificate'},
+ {field:'fitness',name:'Fitness Certificate'},
+ {field:'statePermit',name:'State Permit Certificate'},
+ {field:'nationalPermit',name:'National Permit Certificate'},
+ {field:'tax',name:'Tax Certificate'},
+ {field:'puc',name:'PUC Certificate'}
+];
+
+function extractDocumentVehicleNumber(text){
+ const expression=/(?:AN|AP|AR|AS|BR|CG|CH|DD|DL|DN|GA|GJ|HR|HP|JH|JK|KA|KL|LA|LD|MH|ML|MN|MP|MZ|NL|OD|PB|PY|RJ|SK|TN|TR|TS|UK|UP|WB)[\s.-]*\d{1,2}[\s.-]*[A-Z]{0,3}[\s.-]*\d{4}/gi;
+ for(const candidate of String(text||'').match(expression)||[]){
+  const result=validateVehicleRegistration(candidate);
+  if(result.valid)return result.normalized;
+ }
+ return null;
+}
+
+function documentDateLabel(value){
+ if(!value)return 'Not added';
+ const date=value instanceof Date?value:new Date(value);
+ if(!Number.isFinite(date.getTime()))return 'Not added';
+ return new Intl.DateTimeFormat('en-GB',{
+  timeZone:TIME_ZONE,day:'2-digit',month:'short',year:'numeric'
+ }).format(date).replace(/ /g,'-');
+}
+
+function documentRemainingDays(validTo,now=new Date()){
+ if(!validTo)return null;
+ const expiry=istParts(validTo instanceof Date?validTo:new Date(validTo));
+ const today=istParts(now);
+ return Math.round((Date.UTC(expiry.year,expiry.month-1,expiry.day)-
+  Date.UTC(today.year,today.month-1,today.day))/DAY_MS);
+}
+
+function documentDayStatus(validTo,now=new Date()){
+ const remaining=documentRemainingDays(validTo,now);
+ if(remaining===null)return {remaining:null,status:'Not added',color:'none',remainingText:'Not added'};
+ if(remaining<0)return {
+  remaining,status:'Expired',color:'expired',
+  remainingText:`Expired ${Math.abs(remaining)} day${Math.abs(remaining)===1?'':'s'} ago`
+ };
+ if(remaining<=30){
+  const color=remaining>=25?'green':remaining>=20?'lightGreen':remaining>=15?'lightOrange':
+   remaining>=10?'mediumOrange':remaining>=6?'darkOrange':remaining>=3?'lightRed':'mediumRed';
+  return {remaining,status:'Expiring soon',color,remainingText:`${remaining} day${remaining===1?'':'s'} remaining`};
+ }
+ return {remaining,status:'Valid',color:'valid',remainingText:`${remaining} days remaining`};
+}
+
+function askedVehicleCertificate(query){
+ const text=normalizeText(query);
+ const tests=[
+  ['registration',/\b(registration|rc)\b/],
+  ['insurance',/\binsurance\b/],
+  ['fitness',/\bfitness\b/],
+  ['statePermit',/\bstate permit\b/],
+  ['nationalPermit',/\bnational permit\b/],
+  ['tax',/\b(tax|road tax)\b/],
+  ['puc',/\b(puc|pollution|emission)\b/]
+ ];
+ return tests.find(([,pattern])=>pattern.test(text))?.[0]||null;
+}
+
+function isRegistryExpiryQuestion(query){
+ const text=normalizeText(query);
+ return /\b(expir(?:e|es|ed|ing|y)|validity|renew(?:al)?)\b/.test(text)&&
+  /\b(document|documents|certificate|certificates|insurance|fitness|permit|tax|puc|driver|drivers|licence|license|dl)\b/.test(text);
+}
+
+function registryExpiryKind(query){
+ const text=normalizeText(query);
+ if(/\bdrivers?\b|\b(licence|license|dl)\b/.test(text)&&!/\b(vehicle|vehicles|insurance|fitness|permit|tax|puc)\b/.test(text))return 'driver';
+ if(/\bvehicles?\b/.test(text)||/\b(insurance|fitness|permit|tax|puc|registration)\b/.test(text))return 'vehicle';
+ return 'all';
+}
+
+function askedDriverSearchText(query){
+ return normalizeText(query)
+  .replace(/\b(driver|drivers|licence|license|dl|number|no|details?|validity|transport|non|expiring|expire|expired|expiry|which|who|is|the|of|for|please|show|find|search|record)\b/g,' ')
+  .replace(/\s+/g,' ').trim();
+}
+
+function certificateIsFilled(certificate,version){
+ return Boolean(certificate&&(certificate.number||certificate.validFrom||certificate.validTo||version));
+}
+
+async function documentVersionsFor(models,ownerType,ownerId){
+ if(!models.DocumentVersion)return [];
+ return models.DocumentVersion.find({ownerType,ownerId}).sort({uploadDate:-1}).lean();
+}
+
+async function answerVehicleRegistryQuestion(query,{models,now,permissions}){
+ const vehicleNumber=extractDocumentVehicleNumber(query);
+ const certificateType=askedVehicleCertificate(query);
+ const normalized=normalizeText(query);
+ const vehicleDocumentIntent=Boolean(
+  /\b(doc|docs|document|documents|certificate|certificates|insurance|fitness|permit|tax|puc|registration|rc)\b/.test(normalized)
+ );
+ const expiryQuestion=isRegistryExpiryQuestion(query)&&!vehicleNumber;
+ const driverIntent=!vehicleNumber&&/\b(driver|drivers|licence|license|dl)\b/.test(normalized);
+
+ if(!vehicleNumber&&!expiryQuestion&&!driverIntent)return null;
+ const language=detectLanguage(query);
+ if(!hasPageAccess(permissions,'vehicleRegistry'))return accessDenied(language,'vehicleRegistry');
+
+ if(expiryQuestion){
+  const kind=registryExpiryKind(query);
+  const requestedCertificate=askedVehicleCertificate(query);
+  const expiredOnly=/\bexpired\b/.test(normalized)&&!/\b(expiring|expire in|expires in)\b/.test(normalized);
+  const [vehicles,drivers]=await Promise.all([
+   kind==='driver'?Promise.resolve([]):models.VehicleDocument.find({}).lean(),
+   kind==='vehicle'?Promise.resolve([]):models.DriverRegister.find({}).lean()
+  ]);
+  const rows=[];
+  for(const vehicle of vehicles)for(const cert of VEHICLE_CERTIFICATE_TYPES){
+   if(requestedCertificate&&cert.field!==requestedCertificate)continue;
+   const value=vehicle[cert.field];
+   const state=documentDayStatus(value?.validTo,now);
+   if(state.remaining===null||state.remaining < -15||state.remaining>30||(expiredOnly&&state.remaining>=0))continue;
+   rows.push({
+    targetType:'vehicle',targetName:vehicle.vehicleNumber,certificateType:cert.name,
+    validTo:documentDateLabel(value.validTo),...state
+   });
+  }
+  for(const driver of drivers)for(const [field,name] of [['transport','Transport Licence'],['nonTransport','Non-Transport Licence']]){
+   const value=driver[field];
+   const state=documentDayStatus(value?.validTo,now);
+   if(state.remaining===null||state.remaining < -15||state.remaining>30||(expiredOnly&&state.remaining>=0))continue;
+   rows.push({
+    targetType:'driver',targetName:driver.fullName,certificateType:name,
+    validTo:documentDateLabel(value.validTo),...state
+   });
+  }
+  rows.sort((a,b)=>(a.remaining<0?0:1)-(b.remaining<0?0:1)||a.remaining-b.remaining);
+  const text=rows.length
+   ?localized(language,`${rows.length} document(s) match the expiry filter.`,`${rows.length} दस्तावेज़ expiry filter से मेल खाते हैं।`)
+   :localized(language,'No saved document or licence matches that expiry filter.','उस expiry filter से मेल खाता कोई सहेजा हुआ दस्तावेज़ या लाइसेंस नहीं है।');
+  return answerText(text,'registryExpiryList',{rows,expiredOnly},language);
+ }
+
+ if(vehicleNumber&&vehicleDocumentIntent){
+  const record=await models.VehicleDocument.findOne({vehicleNumber:normalizeVehicleRegistration(vehicleNumber)}).lean();
+  if(!record){
+   return answerText(
+    localized(language,`${vehicleNumber} is not registered in Vehicle Doc.`,`${vehicleNumber} Vehicle Doc में पंजीकृत नहीं है।`),
+    'vehicleDocumentsNotFound',{vehicleNumber},language
+   );
+  }
+  const versions=await documentVersionsFor(models,'vehicle',record._id);
+  const available=certificateType?VEHICLE_CERTIFICATE_TYPES.filter(item=>item.field===certificateType):VEHICLE_CERTIFICATE_TYPES;
+  const certificates=available.map(item=>{
+   const value=record[item.field]||{};
+   const matching=versions.filter(version=>version.certificateType===item.field);
+   const latest=matching[0]||null;
+   const status=documentDayStatus(value.validTo,now);
+   const added=certificateIsFilled(value,latest);
+   return {
+    type:item.field,name:item.name,added,number:value.number||'',
+    validFrom:documentDateLabel(value.validFrom),validTo:documentDateLabel(value.validTo),
+    status:added?status.status:'Not added',color:added?status.color:'none',
+    remaining:added?status.remaining:null,remainingText:added?status.remainingText:'Not added',
+    viewUrl:latest?`/api/document-registry/files/${latest._id}`:null,
+    olderVersions:Math.max(0,matching.length-1)
+   };
+  });
+  const text=localized(
+   language,
+   `${record.vehicleNumber} Vehicle Doc record found.${certificateType?'':' Certificate details are listed below.'}`,
+   `${record.vehicleNumber} का Vehicle Doc रिकॉर्ड मिला।${certificateType?'':' प्रमाणपत्रों का विवरण नीचे दिया गया है।'}`
+  );
+  return answerText(text,'vehicleDocuments',{
+   vehicleNumber:record.vehicleNumber,chassisNumber:record.chassisNumber||'Not added',
+   engineNumber:record.engineNumber||'Not added',
+   showVehicleIdentity:!certificateType||certificateType==='registration',certificates
+  },language);
+ }
+
+ if(driverIntent){
+  const records=await models.DriverRegister.find({}).lean();
+  const search=askedDriverSearchText(query);
+  if(!search)return answerText(
+   localized(language,'Please include a driver name or driving licence number.','कृपया ड्राइवर का नाम या ड्राइविंग लाइसेंस नंबर लिखें।'),
+   'driverPrompt',{},language
+  );
+  const candidates=search.split(' ').filter(Boolean);
+  const matched=records.filter(driver=>{
+   const fullName=normalizeText(driver.fullName);
+   const licence=normalizeText(driver.drivingLicenceNumber);
+   return fullName.includes(search)||licence.includes(search)||
+    candidates.some(token=>token.length>2&&(fullName.includes(token)||licence.includes(token)));
+  });
+  if(!matched.length)return answerText(
+   localized(language,'That driver is not registered in Driver Register.','वह ड्राइवर Driver Register में पंजीकृत नहीं है।'),
+   'driverNotFound',{search},language
+  );
+  const details=await Promise.all(matched.map(async driver=>{
+   const versions=await documentVersionsFor(models,'driver',driver._id);
+   const licences=[['transport','Transport Licence'],['nonTransport','Non-Transport Licence']].map(([field,name])=>{
+    const value=driver[field]||{};
+    const matching=versions.filter(version=>version.certificateType===field);
+    const latest=matching[0]||null;
+    const status=documentDayStatus(value.validTo,now);
+    return {
+     type:field,name,number:value.number||driver.drivingLicenceNumber||'',
+     validFrom:documentDateLabel(value.validFrom),validTo:documentDateLabel(value.validTo),
+     ...status,viewUrl:latest?`/api/document-registry/files/${latest._id}`:null,
+     olderVersions:Math.max(0,matching.length-1)
+    };
+   });
+   return {
+    fullName:driver.fullName,dob:documentDateLabel(driver.dob),
+    drivingLicenceNumber:driver.drivingLicenceNumber||'Not added',
+    licensingAuthority:driver.licensingAuthority||'Not added',licences
+   };
+  }));
+  return answerText(
+   localized(language,`${details.length} Driver Register record(s) found.`,`${details.length} Driver Register रिकॉर्ड मिले।`),
+   'driverLicenceDetails',{drivers:details},language
+  );
+ }
+
+ return null;
 }
 
 function cleanChatQuestion(value){
@@ -587,6 +821,8 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   localized(language,'Please ask a question about a vehicle or plant.','कृपया किसी वाहन या प्लांट के बारे में सवाल पूछें।'),
   'clarification',{},language
  );
+ const registryAnswer=await answerVehicleRegistryQuestion(query,{models,now,permissions});
+ if(registryAnswer)return registryAnswer;
  const normalized=normalizeText(query);
  const dateRequest=parseDateRequest(query,now);
  if(dateRequest.future)return answerText(

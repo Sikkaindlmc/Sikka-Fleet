@@ -542,6 +542,88 @@ test('denies GPS vehicle lists when the user lacks GPS Track permission',async()
  assert.equal(vehicleRead,false);
 });
 
+test('answers vehicle document queries from saved records with India-day status and private file links',async()=>{
+ const document={
+  _id:'vehicle-document-1',vehicleNumber:'UP14GT0300',chassisNumber:'CH-1',engineNumber:'EN-1',
+  insurance:{number:'INS-123',validFrom:new Date('2026-01-01T00:00:00.000Z'),validTo:new Date('2026-11-26T18:30:00.000Z')}
+ };
+ const answer=await service.answerQuestion('up14 gt 0300 insurance details',{
+  models:makeModels({
+   VehicleDocument:{findOne:()=>one(document)},
+   DocumentVersion:{find:()=>chain([
+    {_id:'version-latest',certificateType:'insurance',uploadDate:new Date('2026-11-01T00:00:00.000Z')},
+    {_id:'version-old',certificateType:'insurance',uploadDate:new Date('2026-10-01T00:00:00.000Z')}
+   ])}
+  }),permissions:{vehicleRegistry:true},now
+ });
+ assert.equal(answer.type,'vehicleDocuments');
+ assert.equal(answer.vehicleNumber,'UP14GT0300');
+ assert.deepEqual(answer.certificates.map(item=>item.type),['insurance']);
+ assert.equal(answer.certificates[0].number,'INS-123');
+ assert.equal(answer.certificates[0].remaining,5);
+ assert.equal(answer.certificates[0].status,'Expiring soon');
+ assert.equal(answer.certificates[0].olderVersions,1);
+ assert.equal(answer.certificates[0].viewUrl,'/api/document-registry/files/version-latest');
+});
+
+test('returns every certificate including missing entries for a vehicle document request',async()=>{
+ const answer=await service.answerQuestion('UP14GT0300 documents',{
+  models:makeModels({
+   VehicleDocument:{findOne:()=>one({_id:'vehicle-document-2',vehicleNumber:'UP14GT0300',registration:{number:'RC-1'}})},
+   DocumentVersion:{find:()=>chain([])}
+  }),permissions:{vehicleRegistry:true},now
+ });
+ assert.equal(answer.type,'vehicleDocuments');
+ assert.equal(answer.certificates.length,7);
+ assert.equal(answer.certificates[0].number,'RC-1');
+ assert.equal(answer.certificates[1].added,false);
+ assert.equal(answer.certificates[1].status,'Not added');
+});
+
+test('answers driver licence searches with both licence types and saved details',async()=>{
+ const driver={
+  _id:'driver-1',fullName:'Ramesh Kumar',dob:new Date('1980-04-03T00:00:00.000Z'),
+  drivingLicenceNumber:'DL-12345',licensingAuthority:'RTO Delhi',
+  transport:{number:'DL-12345',validFrom:new Date('2025-01-01T00:00:00.000Z'),validTo:new Date('2026-11-26T18:30:00.000Z')},
+  nonTransport:{number:'DL-12345',validFrom:new Date('2024-01-01T00:00:00.000Z'),validTo:new Date('2027-11-26T18:30:00.000Z')}
+ };
+ const answer=await service.answerQuestion('Ramesh Kumar licence',{
+  models:makeModels({
+   DriverRegister:{find:()=>chain([driver])},
+   DocumentVersion:{find:()=>chain([{_id:'dl-latest',certificateType:'transport',uploadDate:new Date()}])}
+  }),permissions:{vehicleRegistry:true},now
+ });
+ assert.equal(answer.type,'driverLicenceDetails');
+ assert.equal(answer.drivers[0].fullName,'Ramesh Kumar');
+ assert.equal(answer.drivers[0].drivingLicenceNumber,'DL-12345');
+ assert.equal(answer.drivers[0].licences[0].remaining,5);
+ assert.equal(answer.drivers[0].licences[0].viewUrl,'/api/document-registry/files/dl-latest');
+ assert.equal(answer.drivers[0].licences[1].status,'Valid');
+});
+
+test('lists expiry records by least remaining days and denies registry details without View permission',async()=>{
+ const expiryDate=days=>new Date(Date.UTC(2026,10,21+days,18,30));
+ let queried=false;
+ const allowed=await service.answerQuestion('Which documents are expiring in 30 days?',{
+  models:makeModels({
+   VehicleDocument:{find:()=>chain([
+    {vehicleNumber:'UP14GT0300',insurance:{validTo:expiryDate(5)}},
+    {vehicleNumber:'UP12AB0001',fitness:{validTo:expiryDate(-2)}},
+    {vehicleNumber:'DL01AB0005',tax:{validTo:expiryDate(2)}}
+   ])},
+   DriverRegister:{find:()=>chain([])}
+  }),permissions:{vehicleRegistry:true},now
+ });
+ assert.equal(allowed.type,'registryExpiryList');
+ assert.deepEqual(allowed.rows.map(row=>row.remaining),[-2,2,5]);
+ const denied=await service.answerQuestion('UP14GT0300 insurance',{
+  models:makeModels({VehicleDocument:{findOne:()=>{queried=true;return one(null)}}}),
+  permissions:{vehicleRegistry:false},now
+ });
+ assert.equal(denied.type,'forbidden');
+ assert.equal(queried,false);
+});
+
 test('daily retention deletes only GPS and completed plant history older than 60 days',async()=>{
  const filters=[];
  const logs={info(){},error(){}};

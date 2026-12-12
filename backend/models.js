@@ -62,7 +62,7 @@ plantSchema.index({code:1},{unique:true,sparse:true});
 plantSchema.index({plantId:1},{unique:true,sparse:true});
 
 const liveSchema=new mongoose.Schema({
- vehicleNumber:{type:String,required:true,unique:true,index:true},
+ vehicleNumber:{type:String,required:true,unique:true},
  normalizedVehicleNumber:{type:String,required:true},lat:Number,lng:Number,speed:mongoose.Schema.Types.Mixed,
  ignition:{type:mongoose.Schema.Types.Mixed,default:null},ignitionStatus:{type:String,enum:['ON','OFF','UNKNOWN'],default:'UNKNOWN'},
  gpsTime:Date,syncedAt:Date,provider:{type:String,enum:GPS_PROVIDERS},
@@ -312,6 +312,76 @@ sikkaAiChatSchema.index({createdAt:-1});
 sikkaAiChatSchema.index({userId:1,askedAt:-1});
 sikkaAiChatSchema.index({askedAt:-1});
 
+const certificateSchema=new mongoose.Schema({
+ number:{type:String,default:''},
+ validFrom:{type:Date,default:null},
+ validTo:{type:Date,default:null},
+ latestVersion:{type:mongoose.Schema.Types.ObjectId,ref:'DocumentVersion',default:null}
+},{_id:false});
+
+const vehicleDocumentSchema=new mongoose.Schema({
+ vehicleNumber:{type:String,required:true,unique:true,index:true},
+ chassisNumber:{type:String,default:''},
+ engineNumber:{type:String,default:''},
+ registration:certificateSchema,
+ insurance:certificateSchema,
+ fitness:certificateSchema,
+ statePermit:certificateSchema,
+ nationalPermit:certificateSchema,
+ tax:certificateSchema,
+ puc:certificateSchema,
+ createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},
+ updatedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'}
+},{timestamps:true,collection:'vehicle_documents'});
+
+const documentVersionSchema=new mongoose.Schema({
+ ownerType:{type:String,enum:['vehicle','driver'],required:true,index:true},
+ ownerId:{type:mongoose.Schema.Types.ObjectId,required:true,index:true},
+ certificateType:{type:String,required:true,index:true},
+ number:{type:String,default:''},
+ validFrom:{type:Date,default:null},
+ validTo:{type:Date,default:null},
+ chassisNumber:{type:String,default:''},
+ engineNumber:{type:String,default:''},
+ fileName:{type:String,default:''},
+ mimeType:{type:String,default:''},
+ fileSize:{type:Number,default:0},
+ originalSize:{type:Number,default:0},
+ sizeMessage:{type:String,default:''},
+ storage:{type:String,enum:['disk','data'],default:'disk'},
+ filePath:{type:String,default:''},
+ dataUrl:{type:String,default:''},
+ uploadedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User',required:true},
+ uploadedByName:{type:String,required:true},
+ uploadDate:{type:Date,required:true,default:Date.now}
+},{timestamps:true,collection:'document_versions'});
+documentVersionSchema.index({ownerType:1,ownerId:1,certificateType:1,uploadDate:-1});
+
+const driverRegisterSchema=new mongoose.Schema({
+ fullName:{type:String,required:true,index:true},
+ dob:{type:Date,required:true},
+ drivingLicenceNumber:{type:String,required:true,index:true},
+ transport:{certificateSchema},
+ nonTransport:{certificateSchema},
+ licensingAuthority:{type:String,required:true},
+ createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},
+ updatedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'}
+},{timestamps:true,collection:'driver_register'});
+
+const notificationEventSchema=new mongoose.Schema({
+ kind:{type:String,enum:['extended'],required:true},
+ targetType:{type:String,enum:['vehicle','driver'],required:true},
+ targetId:{type:mongoose.Schema.Types.ObjectId,required:true},
+ targetName:{type:String,required:true},
+ certificateType:{type:String,required:true},
+ licenceType:{type:String,default:''},
+ message:{type:String,required:true},
+ extendedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User',required:true},
+ extendedByName:{type:String,required:true},
+ seenBy:[{type:mongoose.Schema.Types.ObjectId,ref:'User'}]
+},{timestamps:true,collection:'notification_events'});
+notificationEventSchema.index({targetType:1,targetId:1,certificateType:1,createdAt:-1});
+
 module.exports={
  User:mongoose.model('User',userSchema),Vehicle:mongoose.model('Vehicle',vehicleSchema),
  Plant:mongoose.model('Plant',plantSchema),VehicleLiveStatus:mongoose.model('VehicleLiveStatus',liveSchema),
@@ -331,5 +401,9 @@ module.exports={
  Session:mongoose.model('Session',sessionSchema),SikkaAiChat:mongoose.model('SikkaAiChat',sikkaAiChatSchema,'SikkaAiChat'),
  GpsSyncLock:mongoose.model('GpsSyncLock',gpsSyncLockSchema),
  SyncStatus:mongoose.model('SyncStatus',syncStatusSchema,'sync_status'),
- GpsSyncRun:mongoose.model('GpsSyncRun',gpsSyncRunSchema)
+ GpsSyncRun:mongoose.model('GpsSyncRun',gpsSyncRunSchema),
+ VehicleDocument:mongoose.model('VehicleDocument',vehicleDocumentSchema,'vehicle_documents'),
+ DocumentVersion:mongoose.model('DocumentVersion',documentVersionSchema,'document_versions'),
+ DriverRegister:mongoose.model('DriverRegister',driverRegisterSchema,'driver_register'),
+ NotificationEvent:mongoose.model('NotificationEvent',notificationEventSchema,'notification_events')
 };

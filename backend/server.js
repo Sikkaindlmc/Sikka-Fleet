@@ -79,6 +79,7 @@ const historyRetention=require('./jobs/historyRetention');
 const {backfillPlanActors}=require('./services/planActorBackfill');
 const {getActivePlanExpiryFilter,setPlanExpiryAfterPlantExit}=require('./services/planExpiry');
 const {getPlantRadiusMeters}=require('./services/plantGeofence');
+const createVehicleRegistryRouter=require('./routes/vehicleRegistryRoutes');
 const {
  GPS_SYNC_INTERVAL_MS,isGpsSchedulerSecretValid,getNextScheduledSyncAt,
  isLastSuccessfulSyncRecent,shouldSelfHealSync,isGpsSyncDelayed,
@@ -89,6 +90,7 @@ let localGpsSchedulerNextAt=null;
 const {
  normalizeVehicleNumber:normalizeNumber,groupByVehicleNumber,vehicleNumberRegex
 }=require('./services/vehicleIdentity');
+const {validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR}=require('./services/vehicleRegistration');
 
 const app=express();
 app.set('trust proxy',1);
@@ -98,6 +100,7 @@ const allowedOrigins=[
  'https://fleet.sikkaind.com',
  'https://sikka-fleet.vercel.app',
  'http://localhost:5173',
+ 'http://127.0.0.1:5173',
  'http://localhost:5000',
  ...(process.env.ALLOWED_ORIGINS?process.env.ALLOWED_ORIGINS.split(',').map(s=>s.trim()).filter(origin=>origin&&origin!=='*'):[])
 ];
@@ -206,6 +209,7 @@ const cronSyncHandler=async(req,res)=>{
 };
 app.get('/api/sync/cron',cronSyncHandler);
 app.use('/uploads',express.static(path.join(__dirname,'uploads')));
+app.use('/api/document-registry',createVehicleRegistryRouter({models:M,auth,permission,requireAdmin,audit}));
 
 async function logCronSyncSkip(at,reason){
  try{
@@ -1763,6 +1767,9 @@ app.get('/api/vehicles/consistency',auth,requireAdmin,async(_req,res)=>{
 });
 app.post('/api/vehicles',auth,permission('Vehicle Registry','edit'),[body('vehicleNumber').trim().notEmpty(),body('fleetType').isIn(['Own Fleet','Contract Fleet']),body('gpsLink').isIn(GPS_PROVIDERS),body('status').isIn(['Active','Inactive'])],async(req,res)=>{
  if(!validationResult(req).isEmpty())return res.status(400).json({error:'Invalid vehicle details'});
+ const registrationCheck=validateVehicleRegistration(req.body.vehicleNumber);
+ if(!registrationCheck.valid)return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
+ req.body.vehicleNumber=registrationCheck.normalized;
  const vehicleNumber=registrationNumber(req.body.vehicleNumber,req.body.gpsLink);
  const normalizedVehicleNumber=normalizeNumber(vehicleNumber);
  const match=vehicleNumberRegex(normalizedVehicleNumber);
@@ -1798,11 +1805,16 @@ app.put('/api/vehicles/:id',auth,permission('Vehicle Registry','edit'),async(req
  const d=Object.fromEntries(allowedFields.filter(key=>Object.prototype.hasOwnProperty.call(req.body,key)).map(key=>[key,req.body[key]]));
  if(d.gpsLink!==undefined&&!GPS_PROVIDERS.includes(d.gpsLink))return res.status(400).json({error:'Invalid GPS provider'});
  if(d.gpsLink!==undefined)d.providerCode=providerCode(d.gpsLink);
- const existingVehicle=await M.Vehicle.findById(req.params.id).select('gpsLink gpsProviders').lean();
+ const existingVehicle=await M.Vehicle.findById(req.params.id).select('vehicleNumber gpsLink gpsProviders').lean();
  if(!existingVehicle)return res.status(404).json({error:'Vehicle not found'});
  for(const key of ['driver','mobile','plant'])if(d[key]!==undefined)d[key]=String(d[key]||'').trim();
  d.updatedBy=req.user.sub;
  if(d.vehicleNumber!==undefined){
+  if(normalizeNumber(d.vehicleNumber)!==normalizeNumber(existingVehicle.vehicleNumber)){
+   const registrationCheck=validateVehicleRegistration(d.vehicleNumber);
+   if(!registrationCheck.valid)return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
+   d.vehicleNumber=registrationCheck.normalized;
+  }
   const provider=d.gpsLink||existingVehicle.gpsLink;
   d.vehicleNumber=registrationNumber(d.vehicleNumber,provider);
   d.normalizedVehicleNumber=normalizeNumber(d.vehicleNumber);
