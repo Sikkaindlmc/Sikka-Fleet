@@ -88,6 +88,15 @@ axios.interceptors.response.use(
 const Auth=createContext(null);
 const useAuth=()=>useContext(Auth);
 const fmt=(d,withTime=true)=>d?new Date(d).toLocaleString('en-IN',{day:'2-digit',month:'2-digit',year:'numeric',...(withTime?{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true}:{})}):'N/A';
+const formatUserActivity=d=>{
+ if(!d)return '-';
+ const parts=new Intl.DateTimeFormat('en-GB',{
+  timeZone:'Asia/Kolkata',day:'2-digit',month:'2-digit',year:'numeric',
+  hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:true
+ }).formatToParts(new Date(d));
+ const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
+ return `${values.day}/${values.month}/${values.year}, ${values.hour}:${values.minute}:${values.second} ${String(values.dayPeriod||'').toLowerCase()}`;
+};
 const fmtIst=d=>{
  if(!d)return 'N/A';
  const parts=new Intl.DateTimeFormat('en-IN',{
@@ -1725,8 +1734,9 @@ function UsersPage(){
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
  return <>
   <div className="page-head"><div><p className="eyebrow">Access control</p><h1>Users</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add User</AnimatedButton>}</div>
-  <Table headers={['Full Name','Username','Status','Last login','Permissions',...(canManage?['']:[])]} rows={items.map(u=>[
-   u.fullName,u.username,<span className={`badge ${u.active?'active':'inactive'}`}>{u.active?'Active':'Inactive'}</span>,fmt(u.lastLogin),
+  <Table headers={['Full Name','Username','Status','Last login','Recent history','Permissions',...(canManage?['']:[])]} rows={items.map(u=>[
+   u.fullName,u.username,<span className={`badge ${u.active?'active':'inactive'}`}>{u.active?'Active':'Inactive'}</span>,formatUserActivity(u.lastLogin),
+   formatUserActivity(u.lastSeenAt),
    u.isAdmin?'Administrator':summarizePermissions(u.permissions),
    ...(canManage?[u.isAdmin?'-':<div className="row-actions" key="actions">
     <AnimatedButton variant="blue" onClick={()=>open(u)}><Edit3 size={16}/></AnimatedButton>
@@ -2166,6 +2176,26 @@ function ChatMessage({message,onAskAgain,onLoadMoreHistory,loadingMoreHistory=fa
 function AppRoutes(){
  const {user,authLoading,authError,retryAuth}=useAuth();
  const location=useLocation();
+ const lastActivityPing=useRef(0);
+ useEffect(()=>{
+  if(!user)return;
+  const recordActivity=()=>{
+   if(document.visibilityState==='hidden')return;
+   const now=Date.now();
+   if(now-lastActivityPing.current<30*1000)return;
+   lastActivityPing.current=now;
+   axios.get('/auth/me').catch(error=>{
+    if(error.response?.status!==401)console.error('Unable to record user activity',error);
+   });
+  };
+  recordActivity();
+  window.addEventListener('focus',recordActivity);
+  document.addEventListener('visibilitychange',recordActivity);
+  return()=>{
+   window.removeEventListener('focus',recordActivity);
+   document.removeEventListener('visibilitychange',recordActivity);
+  };
+ },[user,location.pathname]);
  if(authLoading)return <RouteLoading fullScreen/>;
  if(authError)return <ErrorPage title="Cannot reach server" details={authError.message} onRetry={retryAuth}/>;
  if(!user)return location.pathname==='/login'?<Login/>:<Navigate to="/login" replace state={{from:location}}/>;

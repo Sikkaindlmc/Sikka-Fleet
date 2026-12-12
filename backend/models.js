@@ -20,7 +20,7 @@ const permissionSchema = new mongoose.Schema({
 const userSchema=new mongoose.Schema({
  fullName:{type:String,required:true},username:{type:String,required:true,unique:true,trim:true,lowercase:true},
  passwordHash:{type:String,required:true,select:false},isAdmin:{type:Boolean,default:false},active:{type:Boolean,default:true},
- permissions:{type:permissionSchema,default:()=>({})},lastLogin:{type:Date},failedAttempts:{type:Number,default:0},lockedUntil:{type:Date}
+ permissions:{type:permissionSchema,default:()=>({})},lastLogin:{type:Date},lastSeenAt:{type:Date},failedAttempts:{type:Number,default:0},lockedUntil:{type:Date}
 },{timestamps:true});
 
 const vehicleGpsProviderSchema=new mongoose.Schema({

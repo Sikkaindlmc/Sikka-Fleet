@@ -437,6 +437,8 @@ const GPS_PROVIDER_DEFAULTS={
 };
 let fleetxLiveShapeLogged=false;
 const ADMIN_USERNAME=String(process.env.ADMIN_USERNAME||'').trim().toLowerCase();
+const ACTIVITY_WRITE_INTERVAL_MS=30*1000;
+const lastSeenWrites=new Map();
 function isAdminAccount(user){return Boolean(user?.isAdmin||user?.username?.toLowerCase()===ADMIN_USERNAME);}
 function signAccess(user,sessionId){const isAdmin=isAdminAccount(user);return jwt.sign({sub:user._id,perms:normalizePermissions(user.permissions,isAdmin),isAdmin,sid:sessionId},process.env.JWT_SECRET,{expiresIn:'15m'});}
 function signRefresh(user,sessionId){return jwt.sign({sub:user._id,tokenVersion:1,sid:sessionId},process.env.JWT_SECRET,{expiresIn:'30d'});}
@@ -452,10 +454,21 @@ function auth(req,res,next){
   Promise.all([
    M.Session.findOne({sessionId:claims.sid,revoked:false,expiresAt:{$gt:new Date()}}),
    M.User.findById(claims.sub).select('fullName username active isAdmin permissions')
-  ]).then(([session,user])=>{
+  ]).then(async ([session,user])=>{
    if(!session||!user||!user.active)return res.status(401).json({error:'Unauthorized'});
    const isAdmin=isAdminAccount(user);
    req.user={...claims,fullName:user.fullName,username:user.username,isAdmin,perms:normalizePermissions(user.permissions,isAdmin)};
+   const userId=String(user._id);
+   const now=Date.now();
+   if(now-(lastSeenWrites.get(userId)||0)>=ACTIVITY_WRITE_INTERVAL_MS){
+    lastSeenWrites.set(userId,now);
+    try{
+     await M.User.updateOne({_id:user._id},{$set:{lastSeenAt:new Date(now)}});
+    }catch(error){
+     if(lastSeenWrites.get(userId)===now)lastSeenWrites.delete(userId);
+     console.error('[activity tracking] Failed to update last seen time',error.message);
+    }
+   }
    next();
   }).catch(next);
  }catch{return res.status(401).json({error:'Unauthorized'});}
