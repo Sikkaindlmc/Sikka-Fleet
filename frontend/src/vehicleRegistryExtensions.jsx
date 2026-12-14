@@ -169,11 +169,11 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
   const [historyOpen,setHistoryOpen]=useState(false);const [deleteTarget,setDeleteTarget]=useState(null);
   const [history,setHistory]=useState([]);const [row,setRow]=useState(null);const [deleteText,setDeleteText]=useState('');
   const [historyVersionTarget,setHistoryVersionTarget]=useState(null);const [historyDeleteText,setHistoryDeleteText]=useState('');
-  const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
+  const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
    [`${key}Number`,''],[`${key}ValidFrom`,''],[`${key}ValidTo`,'']
   ])),files:{}});
   const [form,setForm]=useState(empty());
-  const [update,setUpdate]=useState({certificateType:'registration',number:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',file:null});
+  const [update,setUpdate]=useState({certificateType:'registration',number:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
   const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.edit===true);
   const isAdmin=Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
   const load=async()=>{const result=await loadRegistryItems('/document-registry/vehicle-documents','vehicle documents');if(result)setItems(result)};
@@ -185,11 +185,20 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    return()=>{active=false};
   },[]);
   const normalizeValue=e=>normalizeVehicleRegistrationInput(e.target.value);
+  const netPassingWeight=(unladen,laden)=>{
+   if(unladen===''||laden===''||!Number.isFinite(Number(unladen))||!Number.isFinite(Number(laden)))return '';
+   return ((Number(laden)-Number(unladen))/1000).toFixed(3);
+  };
+  const validPositiveWeights=values=>['unladenWeightKgs','ladenGvWeightKgs'].every(key=>
+   values[key]===''||(Number.isFinite(Number(values[key]))&&Number(values[key])>0)
+  );
   const saveAdd=async()=>{
    const check=validateVehicleRegistration(form.vehicleNumber);
    if(!check.valid){showToast(VEHICLE_REGISTRATION_ERROR,'error');return;}
+   if(!validPositiveWeights(form)){showToast('Weights must be positive numbers.','error');return;}
    try{
     const data=new FormData();data.append('vehicleNumber',check.normalized);data.append('chassisNumber',form.chassisNumber);data.append('engineNumber',form.engineNumber);
+    data.append('fuelType',form.fuelType);data.append('unladenWeightKgs',form.unladenWeightKgs);data.append('ladenGvWeightKgs',form.ladenGvWeightKgs);
     for(const [key] of certificateTypes){
      data.append(`${key}Number`,form[`${key}Number`]||'');
      data.append(`${key}ValidFrom`,form[`${key}ValidFrom`]||'');
@@ -204,16 +213,18 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    }catch(e){showToast(e.response?.data?.error||e.message||'Save failed','error');}
   };
   const openUpdate=row=>{
-   setRow(row);setUpdate({certificateType:'registration',number:row.registration?.number||'',validFrom:row.registration?.validFrom?.slice(0,10)||'',validTo:row.registration?.validTo?.slice(0,10)||'',chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',file:null});setUpdateOpen(true);
+   setRow(row);setUpdate({certificateType:'registration',number:row.registration?.number||'',validFrom:row.registration?.validFrom?.slice(0,10)||'',validTo:row.registration?.validTo?.slice(0,10)||'',chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
   };
   const changeCertificateType=value=>{
    const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',validFrom:cert?.validFrom?.slice(0,10)||'',validTo:cert?.validTo?.slice(0,10)||'',chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
   };
   const saveUpdate=async()=>{
+   if(!validPositiveWeights(update)){showToast('Weights must be positive numbers.','error');return;}
    try{
     const data=new FormData();data.append('certificateType',update.certificateType);
     data.append('number',update.number);data.append('validFrom',update.validFrom);data.append('validTo',update.validTo);
     data.append('chassisNumber',update.chassisNumber);data.append('engineNumber',update.engineNumber);
+    data.append('fuelType',update.fuelType);data.append('unladenWeightKgs',update.unladenWeightKgs);data.append('ladenGvWeightKgs',update.ladenGvWeightKgs);
     if(update.file){
      const prepared=await prepareUpload(update.file);data.append('file',prepared.file,prepared.file.name);
      data.append('originalSize',String(prepared.originalSize));data.append('sizeMessage',prepared.sizeMessage||'');
@@ -255,7 +266,8 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
     'State Permit Certificate Number','State Permit Valid From','State Permit Valid To',
     'National Permit Certificate Number','National Permit Valid From','National Permit Valid To',
     'Tax Certificate Number','Tax Valid From','Tax Valid To',
-    'PUC Certificate Number','PUC Valid From','PUC Valid To'
+    'PUC Certificate Number','PUC Valid From','PUC Valid To',
+    'Fuel Type','Unladen Weight (Kgs)','Laden/GV Weight (Kgs)','Net Passing Weight (MT)'
    ];
    const data=filtered.map(item=>[
     item.vehicleNumber||'',item.engineNumber||'',item.chassisNumber||'',
@@ -265,7 +277,9 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
     item.statePermit?.number||'',item.statePermit?.validFrom||'',item.statePermit?.validTo||'',
     item.nationalPermit?.number||'',item.nationalPermit?.validFrom||'',item.nationalPermit?.validTo||'',
     item.tax?.number||'',item.tax?.validFrom||'',item.tax?.validTo||'',
-    item.puc?.number||'',item.puc?.validFrom||'',item.puc?.validTo||''
+    item.puc?.number||'',item.puc?.validFrom||'',item.puc?.validTo||'',
+    item.fuelType||'',item.unladenWeightKgs??'',item.ladenGvWeightKgs??'',
+    item.unladenWeightKgs==null||item.ladenGvWeightKgs==null?'':((item.ladenGvWeightKgs-item.unladenWeightKgs)/1000).toFixed(3)
    ]);
    const dateColumns=new Set([4,5,7,8,10,11,13,14,16,17,19,20,22,23]);
    const wb=XLSX.utils.book_new();const ws=createRegistryExportSheet(headers,data,dateColumns);XLSX.utils.book_append_sheet(wb,ws,'Vehicle Doc');
@@ -285,6 +299,10 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
      <label className="span-2">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})}/></label>
      <label>Chassis Number<input value={form.chassisNumber} onChange={e=>setForm({...form,chassisNumber:e.target.value})}/></label>
      <label>Engine Number<input value={form.engineNumber} onChange={e=>setForm({...form,engineNumber:e.target.value})}/></label>
+     <label>Fuel Type<select value={form.fuelType} onChange={e=>setForm({...form,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
+     <label>Unladen Weight (Kgs)<input type="number" min="0.000001" step="any" inputMode="decimal" value={form.unladenWeightKgs} onChange={e=>setForm({...form,unladenWeightKgs:e.target.value})}/></label>
+     <label>Laden/GV Weight (Kgs)<input type="number" min="0.000001" step="any" inputMode="decimal" value={form.ladenGvWeightKgs} onChange={e=>setForm({...form,ladenGvWeightKgs:e.target.value})}/></label>
+     <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(form.unladenWeightKgs,form.ladenGvWeightKgs)}/></label>
     </div>
     {certificateTypes.map(([key,label])=><div className="certificate-section" key={key}><h3>{label} Certificate</h3><div className="form-grid">
      <label>Certificate Number<input value={form[`${key}Number`]} onChange={e=>setForm({...form,[`${key}Number`]:e.target.value})}/></label>
@@ -301,6 +319,10 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
      <label>Valid From<input type="date" value={update.validFrom} onChange={e=>setUpdate({...update,validFrom:e.target.value})}/></label>
      <label>Valid To<input type="date" value={update.validTo} onChange={e=>setUpdate({...update,validTo:e.target.value})}/></label>
      {update.certificateType==='registration'&&<><label>Chassis Number<input value={update.chassisNumber} onChange={e=>setUpdate({...update,chassisNumber:e.target.value})}/></label><label>Engine Number<input value={update.engineNumber} onChange={e=>setUpdate({...update,engineNumber:e.target.value})}/></label></>}
+     <label>Fuel Type<select value={update.fuelType} onChange={e=>setUpdate({...update,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
+     <label>Unladen Weight (Kgs)<input type="number" min="0.000001" step="any" inputMode="decimal" value={update.unladenWeightKgs} onChange={e=>setUpdate({...update,unladenWeightKgs:e.target.value})}/></label>
+     <label>Laden/GV Weight (Kgs)<input type="number" min="0.000001" step="any" inputMode="decimal" value={update.ladenGvWeightKgs} onChange={e=>setUpdate({...update,ladenGvWeightKgs:e.target.value})}/></label>
+     <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(update.unladenWeightKgs,update.ladenGvWeightKgs)}/></label>
      <label className="span-2">Upload certificate<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setUpdate({...update,file:e.target.files?.[0]||null})}/></label>
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
    </Modal>

@@ -44,6 +44,29 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
    filePath:`/uploads/${file.filename}`,dataUrl:''};
  }
 
+ function vehicleWeightDetails(body) {
+  const fuelType=String(body.fuelType||'');
+  if (!['','Diesel','Petrol','CNG','Electric'].includes(fuelType)) {
+   return {error:'Select a valid fuel type.'};
+  }
+  const parseWeight=(value,label)=>{
+   if (value==null||String(value).trim()==='') return {value:null};
+   const number=Number(value);
+   if (!Number.isFinite(number)||number<=0) return {error:`${label} must be a positive number.`};
+   return {value:number};
+  };
+  const unladen=parseWeight(body.unladenWeightKgs,'Unladen Weight');
+  if (unladen.error) return unladen;
+  const laden=parseWeight(body.ladenGvWeightKgs,'Laden/GV Weight');
+  if (laden.error) return laden;
+  return {values:{
+   fuelType,
+   unladenWeightKgs:unladen.value,
+   ladenGvWeightKgs:laden.value,
+   netPassingWeightMt:unladen.value===null||laden.value===null?null:(laden.value-unladen.value)/1000
+  }};
+ }
+
  function validDatePair(validFrom,validTo) {
   if (!validFrom && !validTo) return true;
   if (!validFrom || !validTo) return false;
@@ -109,8 +132,10 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   if (!check.valid) return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
   const vehicleNumber=check.normalized;
   if (await models.VehicleDocument.exists({vehicleNumber})) return res.status(409).json({error:'Vehicle document record already exists'});
+  const vehicleDetails=vehicleWeightDetails(req.body);
+  if (vehicleDetails.error) return res.status(400).json({error:vehicleDetails.error});
   const payload={vehicleNumber,chassisNumber:String(req.body.chassisNumber||'').trim(),engineNumber:String(req.body.engineNumber||'').trim(),
-   createdBy:req.user.sub,updatedBy:req.user.sub};
+   ...vehicleDetails.values,createdBy:req.user.sub,updatedBy:req.user.sub};
   for (const [field,label] of Object.entries(CERTIFICATE_FIELDS)) {
    const fields={
     number:String(req.body[`${field}Number`]||'').trim(),
@@ -149,6 +174,12 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   if (!CERTIFICATE_FIELDS[field]) return res.status(400).json({error:'Invalid certificate type'});
   const fields=certificateInput(req.body,field);
   if (!validDatePair(fields.validFrom,fields.validTo)) return res.status(400).json({error:'Valid To must be after Valid From.'});
+  const hasVehicleDetails=['fuelType','unladenWeightKgs','ladenGvWeightKgs'].some(key=>Object.prototype.hasOwnProperty.call(req.body,key));
+  if (hasVehicleDetails) {
+   const vehicleDetails=vehicleWeightDetails(req.body);
+   if (vehicleDetails.error) return res.status(400).json({error:vehicleDetails.error});
+   Object.assign(document,vehicleDetails.values);
+  }
   const oldValidTo=document[field]?.validTo;
   document[field]={...fields,latestVersion:document[field]?.latestVersion};
   if (field==='registration') {
