@@ -6,7 +6,7 @@ const {parseRegistryDate,parseRegistryDatePair}=require('../services/vehicleRegi
 const {VehicleDocument}=require('../models');
 
 async function withRouter(models,run,{
- memoryStorage=false,isAdmin=false,requireAdmin=(req,res,next)=>next(),documentExtractor
+ memoryStorage=false,isAdmin=false,requireAdmin=(req,res,next)=>next()
 }={}) {
  const previousVercel=process.env.VERCEL;
  if(memoryStorage)process.env.VERCEL='1';
@@ -20,7 +20,7 @@ async function withRouter(models,run,{
   const permission=()=> (req,res,next)=>next();
   app.use(express.json());
   app.use('/api/document-registry',createVehicleRegistryRouter({
-   models,auth,permission,requireAdmin,audit:async()=>{},documentExtractor
+   models,auth,permission,requireAdmin,audit:async()=>{}
   }));
   server=app.listen(0,'127.0.0.1');
   await new Promise(resolve=>server.once('listening',resolve));
@@ -52,29 +52,11 @@ function dateInputOffset(days){
  return `${String(date.getUTCMonth()+1).padStart(2,'0')}/${String(date.getUTCDate()).padStart(2,'0')}/${date.getUTCFullYear()}`;
 }
 
-test('extract-document requires an uploaded file and forwards scoped vehicle context',async()=>{
- let extractionRequest;
+test('document extraction endpoint is no longer available',async()=>{
  await withRouter({},async url=>{
-  const form=new FormData();
-  form.append('documentType','tax');
-  form.append('vehicleNumber','MH12AB1234');
-  form.append('masterChassisNumber','CHASSIS1');
-  form.append('masterEngineNumber','ENGINE1');
-  form.append('file',new Blob([Buffer.from([137,80,78,71,13,10,26,10])],{type:'image/png'}),'tax.png');
-  const response=await fetch(`${url}/extract-document`,{method:'POST',body:form});
-  assert.equal(response.status,200);
-  assert.deepEqual(await response.json(),{fields:{application_number:'APP-1'},warnings:[]});
- },{
-  documentExtractor:async request=>{
-   extractionRequest=request;
-   return {fields:{application_number:'APP-1'},warnings:[]};
-  }
+  const response=await fetch(`${url}/extract-document`,{method:'POST'});
+  assert.equal(response.status,404);
  });
- assert.equal(extractionRequest.documentType,'tax');
- assert.equal(extractionRequest.vehicleContext.vehicleNumber,'MH12AB1234');
- assert.equal(extractionRequest.vehicleContext.chassisNumber,'CHASSIS1');
- assert.equal(extractionRequest.vehicleContext.engineNumber,'ENGINE1');
- assert.equal(extractionRequest.file.mimetype,'image/png');
 });
 
 test('persists Tax Receipt No. separately from Application No. on create',async()=>{

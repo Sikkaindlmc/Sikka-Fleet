@@ -1,11 +1,9 @@
 const express = require('express');
 const multer = require('multer');
-const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
 const {validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR}=require('../services/vehicleRegistration');
 const {parseRegistryDate,parseRegistryDatePair,sameRegistryDate}=require('../services/vehicleRegistryDate');
-const {DocumentExtractionError,extractVehicleDocument}=require('../services/vehicleDocumentExtractionService');
 
 function documentFileFilter(_req,file,cb) {
  if (['application/pdf','image/jpeg','image/png'].includes(file.mimetype)) cb(null,true);
@@ -22,7 +20,7 @@ const CERTIFICATE_FIELDS={
  puc:'PUC'
 };
 
-function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit,documentExtractor=extractVehicleDocument}) {
+function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}) {
  const router=express.Router();
  const uploadDirectory=path.join(__dirname,'..','uploads');
  if(process.env.VERCEL!=='1')fs.mkdirSync(uploadDirectory,{recursive:true});
@@ -35,23 +33,6 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit,
   storage,
   limits:{fileSize:4*1024*1024},
   fileFilter:documentFileFilter
- });
- const vehicleDocumentUpload=multer({
-  storage,
-  limits:{fileSize:10*1024*1024},
-  fileFilter:documentFileFilter
- });
- const extractionUpload=multer({
-  storage:multer.memoryStorage(),
-  limits:{fileSize:10*1024*1024},
-  fileFilter:documentFileFilter
- });
- const extractionLimiter=rateLimit({
-  windowMs:60*1000,max:12,standardHeaders:true,legacyHeaders:false,
-  keyGenerator:req=>String(req.user.sub),
-  handler:(_req,res)=>res.status(429).json({
-   code:'rate_limited',error:'Too many document read requests. Please try again in a minute.'
-  })
  });
  const viewVehicle=permission('Vehicle Registry','view');
  const editVehicle=permission('Vehicle Registry','edit');
@@ -184,42 +165,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit,
   res.json({items});
  });
 
- router.post('/extract-document',auth,editVehicle,extractionLimiter,extractionUpload.single('file'),async(req,res)=>{
- try {
-  const vehicleCheck=validateVehicleRegistration(req.body.vehicleNumber);
-  let vehicleContext={
-   vehicleNumber:vehicleCheck.valid?vehicleCheck.normalized:String(req.body.vehicleNumber||'').trim(),
-   chassisNumber:String(req.body.masterChassisNumber||'').trim(),
-   engineNumber:String(req.body.masterEngineNumber||'').trim()
-  };
-  if (vehicleCheck.valid&&models.VehicleDocument&&typeof models.VehicleDocument.findOne==='function') {
-   const existing=await models.VehicleDocument.findOne({vehicleNumber:vehicleCheck.normalized}).lean();
-   if (existing) {
-    vehicleContext={
-     vehicleNumber:existing.vehicleNumber,
-     chassisNumber:existing.chassisNumber||vehicleContext.chassisNumber,
-     engineNumber:existing.engineNumber||vehicleContext.engineNumber
-    };
-   }
-  }
-  const result=await documentExtractor({
-   file:req.file,documentType:req.body.documentType,vehicleContext
-  });
-  res.json(result);
- } catch (error) {
-  if (error instanceof DocumentExtractionError) {
-   return res.status(error.status).json({code:error.code,error:error.message});
-  }
-  console.error('[Vehicle Registry] document extraction failed',{
-   message:error.message,documentType:String(req.body.documentType||'')
-  });
-  res.status(502).json({
-   code:'extraction_failed',error:'Could not read the document. Please fill the details manually.'
-  });
- }
- });
-
- router.post('/vehicle-documents',auth,editVehicle,vehicleDocumentUpload.any(),async(req,res)=>{
+ router.post('/vehicle-documents',auth,editVehicle,upload.any(),async(req,res)=>{
   const check=validateVehicleRegistration(req.body.vehicleNumber);
   if (!check.valid) return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
   const vehicleNumber=check.normalized;
@@ -273,7 +219,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit,
   res.status(201).json(document);
  });
 
- router.put('/vehicle-documents/:id',auth,editVehicle,vehicleDocumentUpload.single('file'),async(req,res)=>{
+ router.put('/vehicle-documents/:id',auth,editVehicle,upload.single('file'),async(req,res)=>{
   const document=await models.VehicleDocument.findById(req.params.id);
   if (!document) return res.status(404).json({error:'Vehicle document record not found'});
   const certificateTypeAliases={
@@ -570,9 +516,8 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit,
 
  router.use((error,req,res,next)=>{
   if (error instanceof multer.MulterError) {
-   const vehicleDocumentRoute=req.path.startsWith('/vehicle-documents')||req.path==='/extract-document';
    return res.status(400).json({error:error.code==='LIMIT_FILE_SIZE'
-    ?`File is too large. Maximum allowed size is ${vehicleDocumentRoute?'10':'4'} MB.`:error.message});
+    ?'File is too large. Maximum allowed size is 4 MB.':error.message});
   }
   if (error) return res.status(400).json({error:error.message||'Invalid upload'});
   next();

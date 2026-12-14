@@ -5,8 +5,8 @@ import * as XLSX from 'xlsx';
 import {PDFDocument} from 'pdf-lib';
 import {Bell,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Download,Eye,Plus,Search,Trash2,Edit3} from 'lucide-react';
 import './vehicleRegistryDatePicker.css';
-import './vehicleDocumentAutoRead.css';
-import {AutoFillField,DocumentUploadReview} from './VehicleDocumentAutoRead.jsx';
+import './vehicleDocumentUpload.css';
+import {DocumentField,DocumentUploadFields} from './VehicleDocumentUpload.jsx';
 import {normalizeVehicleRegistrationInput,validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR} from './vehicleRegistration.js';
 import {dateInputToIso,dateInputValue,documentStatus,documentStatusForRemaining,formatDateDDMMMYYYY,indiaTodayIso,isValidDateInput,normalizeDateInput,parseDateInput} from './documentStatus.js';
 
@@ -18,37 +18,6 @@ const certificateNumberLabels={
  registration:null,insurance:'Policy Number',fitness:null,statePermit:'Permit No.',
  nationalPermit:'Permit No.',tax:'Application No.',puc:'Certificate Number'
 };
-const extractionFields={
- registration:[['chassis_number','chassisNumber'],['engine_number','engineNumber'],
-  ['unladen_weight_kgs','unladenWeightKgs'],['laden_gv_weight_kgs','ladenGvWeightKgs']],
- insurance:[['policy_number','number'],['valid_from','validFrom'],['valid_to','validTo']],
- statePermit:[['permit_number','number'],['valid_from','validFrom'],['valid_to','validTo']],
- nationalPermit:[['permit_number','number'],['valid_from','validFrom'],['valid_to','validTo']],
- tax:[['application_number','number'],['receipt_number','receiptNumber'],['valid_from','validFrom'],['valid_to','validTo']],
- puc:[['certificate_number','number'],['valid_from','validFrom'],['valid_to','validTo']]
-};
-
-function extractionTargetField(context,section,field){
- if(context!=='add')return field;
- if(field==='number')return section==='tax'?'taxNumber':`${section}Number`;
- if(field==='receiptNumber')return 'taxReceiptNumber';
- if(field==='validFrom'||field==='validTo')return `${section}${field[0].toUpperCase()}${field.slice(1)}`;
- return field;
-}
-
-function extractionPatch(context,section,fields,confidence){
- const patch={},metadata={};
- for(const [source,field] of extractionFields[section]||[]){
-  const target=extractionTargetField(context,section,field);
-  const raw=fields?.[source];
-  patch[target]=source==='valid_from'||source==='valid_to'
-   ?dateInputValue(raw)
-   :raw==null?'':String(raw);
-  metadata[target]={confidence:Number(confidence?.[source])||0,edited:false};
- }
- return {patch,metadata};
-}
-
 function expiringCertificateTypes(row){
  return certificateTypes.filter(([key])=>Boolean(row?.[key]?.validTo)&&documentStatus(row[key].validTo)!==null);
 }
@@ -465,7 +434,6 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
   ])),files:{}});
   const [form,setForm]=useState(empty());
   const [update,setUpdate]=useState({certificateType:'registration',number:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
-  const [autoRead,setAutoRead]=useState({});
   const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.edit===true);
   const isAdmin=Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
   const load=async()=>{const result=await loadRegistryItems('/document-registry/vehicle-documents','vehicle documents');if(result)setItems(result)};
@@ -488,107 +456,14 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
   const weightRangeInvalid=values=>hasEnteredValue(values.unladenWeightKgs)&&hasEnteredValue(values.ladenGvWeightKgs)
    &&Number.isFinite(Number(values.unladenWeightKgs))&&Number.isFinite(Number(values.ladenGvWeightKgs))
    &&Number(values.ladenGvWeightKgs)<=Number(values.unladenWeightKgs);
-  const autoReadKey=(context,section)=>`${context}:${section}`;
-  const getAutoRead=(context,section)=>autoRead[autoReadKey(context,section)]||{};
-  const isAutoReadPending=context=>Object.entries(autoRead).some(([key,state])=>
-   key.startsWith(`${context}:`)&&state.loading
-  );
-  const clearAutoReadContext=context=>setAutoRead(current=>Object.fromEntries(
-   Object.entries(current).filter(([key])=>!key.startsWith(`${context}:`))
-  ));
-  const markAutoFieldEdited=(context,section,field)=>{
-   const target=extractionTargetField(context,section,field);
-   const key=autoReadKey(context,section);
-   setAutoRead(current=>{
-    const state=current[key];
-    if(!state?.fields?.[target])return current;
-    return {...current,[key]:{...state,fields:{...state.fields,[target]:{...state.fields[target],edited:true}}}};
-   });
-  };
-  const clearAutoFilledFields=(context,section,setValues)=>{
-   const fields=extractionFields[section]||[];
-   const state=getAutoRead(context,section);
-   const patch=Object.fromEntries(fields.filter(([,field])=>
-    !state.fields?.[extractionTargetField(context,section,field)]?.edited
-   ).map(([,field])=>[extractionTargetField(context,section,field),'']));
-   setValues(current=>({...current,...patch}));
-   setAutoRead(current=>({...current,[autoReadKey(context,section)]:{
-    loading:false,fields:Object.fromEntries(Object.entries(state.fields||{}).filter(([,meta])=>meta.edited)),
-    warnings:[],error:'',wrongType:false
-   }}));
-  };
-  const readVehicleDocument=async(context,section,file,currentValues,setValues)=>{
-   if(!file||!extractionFields[section])return;
-   const key=autoReadKey(context,section);
-   const previousState=getAutoRead(context,section);
-   const previousFields=previousState.fields||{};
-   const preservedManualFields=new Set(extractionFields[section].flatMap(([,field])=>{
-    const target=extractionTargetField(context,section,field);
-    return previousFields[target]?.edited||(!previousFields[target]&&hasEnteredValue(currentValues[target]))
-     ?[target]:[];
-   }));
-   setValues(current=>{
-    const next={...current};
-    for(const [,field] of extractionFields[section]){
-     const target=extractionTargetField(context,section,field);
-     if(previousFields[target]&&!previousFields[target].edited)next[target]='';
-    }
-    return next;
-   });
-   setAutoRead(current=>({...current,[key]:{
-    ...previousState,loading:true,warnings:[],error:'',wrongType:false
-   }}));
-   const data=new FormData();
-   data.append('documentType',section);
-   data.append('file',file,file.name);
-   const vehicleNumber=context==='add'?currentValues.vehicleNumber:row?.vehicleNumber;
-   const existing=items.find(item=>vehicleNumberKey(item.vehicleNumber)===vehicleNumberKey(vehicleNumber));
-   data.append('vehicleNumber',vehicleNumber||'');
-   data.append('masterChassisNumber',existing?.chassisNumber||currentValues.chassisNumber||row?.chassisNumber||'');
-   data.append('masterEngineNumber',existing?.engineNumber||currentValues.engineNumber||row?.engineNumber||'');
-   try{
-    const response=await axios.post('/document-registry/extract-document',data,{headers:{'Content-Type':'multipart/form-data'}});
-    const result=extractionPatch(context,section,response.data?.fields,response.data?.confidence);
-    setValues(current=>{
-     const next={...current,...result.patch};
-     for(const [,field] of extractionFields[section]){
-      const target=extractionTargetField(context,section,field);
-      if(preservedManualFields.has(target))next[target]=current[target];
-     }
-     return next;
-    });
-    setAutoRead(current=>{
-     const fields={...result.metadata};
-     for(const target of preservedManualFields){
-      if(!previousFields[target]?.edited)delete fields[target];
-     }
-     for(const [target,metadata] of Object.entries(previousFields)){
-      if(metadata.edited&&fields[target])fields[target]={...fields[target],edited:true};
-     }
-     return {...current,[key]:{
-      loading:false,fields,warnings:response.data?.warnings||[],error:'',wrongType:false
-     }};
-    });
-   }catch(error){
-    const wrongType=error.response?.data?.code==='wrong_document_type';
-    setAutoRead(current=>({...current,[key]:{
-     loading:false,fields:Object.fromEntries(Object.entries(previousFields).filter(([,metadata])=>metadata.edited)),
-     warnings:[],wrongType,
-     error:wrongType
-      ?error.response?.data?.error||`This does not look like a ${section==='statePermit'||section==='nationalPermit'?'Permit':section} document.`
-      :'Could not read the document. Please fill the details manually.'
-    }}));
-   }
-  };
-  const selectDocumentFile=(context,section,file,currentValues,setValues)=>{
+  const selectDocumentFile=(context,section,file,setValues)=>{
    if(!file)return;
-   if(file.size>10*1024*1024){showToast('File is too large. Maximum allowed size is 10 MB.','error');return;}
+   if(file.size>4*1024*1024){showToast('File is too large. Maximum allowed size is 4 MB.','error');return;}
    if(!['application/pdf','image/jpeg','image/png'].includes(file.type)){
     showToast('Invalid file type. Only PDF, JPG, JPEG and PNG files are allowed.','error');return;
    }
    if(context==='add')setValues(current=>({...current,files:{...current.files,[section]:file}}));
    else setValues(current=>({...current,file}));
-   if(extractionFields[section])readVehicleDocument(context,section,file,currentValues,setValues);
   };
   const warnDuplicate=(field,value,excludeId)=>{
    if(!field)return;
@@ -596,7 +471,6 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    if(error)showToast(error,'error');
   };
   const saveAdd=async()=>{
-   if(isAutoReadPending('add')){showToast('Please wait for document reading to finish.','error');return;}
    const check=validateVehicleRegistration(form.vehicleNumber);
    if(!check.valid){showToast(VEHICLE_REGISTRATION_ERROR,'error');return;}
    if(certificateTypes.some(([key])=>dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]))){
@@ -619,7 +493,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      data.append(`${key}ValidTo`,dateInputToIso(form[`${key}ValidTo`]));
      if(key==='tax')data.append('taxReceiptNumber',form.taxReceiptNumber||'');
      if(form.files[key]){
-      const prepared=await prepareUpload(form.files[key],{maxSize:10*1024*1024});data.append(`${key}File`,prepared.file,prepared.file.name);
+      const prepared=await prepareUpload(form.files[key]);data.append(`${key}File`,prepared.file,prepared.file.name);
       data.append(`${key}OriginalSize`,String(prepared.originalSize));data.append(`${key}SizeMessage`,prepared.sizeMessage||'');
      }
     }
@@ -628,26 +502,22 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    }catch(e){showToast(e.response?.data?.error||e.message||'Save failed','error');}
   };
   const openUpdate=row=>{
-   clearAutoReadContext('update');
    setRow(row);setUpdate({certificateType:'registration',number:row.registration?.number||'',receiptNumber:'',validFrom:dateInputValue(row.registration?.validFrom),validTo:dateInputValue(row.registration?.validTo),chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
   };
   const changeCertificateType=value=>{
-   clearAutoReadContext('update');
    const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',receiptNumber:value==='tax'?cert?.receiptNumber||'':'',validFrom:dateInputValue(cert?.validFrom),validTo:dateInputValue(cert?.validTo),chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
   };
   const openRenewal=row=>{
-   clearAutoReadContext('renewal');
    setRow(row);setRenewalType('');
    setRenewalForm({number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
    setRenewalOpen(true);
   };
   const saveRenewal=async()=>{
-   if(isAutoReadPending('renewal')){showToast('Please wait for document reading to finish.','error');return;}
    if(!renewalType){showToast('Select an Update Type.','error');return;}
    if(dateRangeOrderInvalid(renewalForm.validFrom,renewalForm.validTo)){
     showToast('Valid To must be after Valid From','error');return;
    }
-   if(!validDateRangeInput(renewalForm.validFrom,renewalForm.validTo,{allowSameDate:!extractionFields[renewalType]})){
+   if(!validDateRangeInput(renewalForm.validFrom,renewalForm.validTo)){
     showToast('Enter valid dd-mmm-yyyy dates, with Valid To on or after Valid From.','error');return;
    }
    if(!renewalForm.file){showToast('Please upload the new certificate.','error');return;}
@@ -679,7 +549,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      data.append('unladenWeightKgs',renewalForm.unladenWeightKgs||row?.unladenWeightKgs||'');
      data.append('ladenGvWeightKgs',renewalForm.ladenGvWeightKgs||row?.ladenGvWeightKgs||'');
     }
-    const prepared=await prepareUpload(renewalForm.file,{maxSize:10*1024*1024});
+    const prepared=await prepareUpload(renewalForm.file);
     data.append('file',prepared.file,prepared.file.name);
     data.append('originalSize',String(prepared.originalSize));
     data.append('sizeMessage',prepared.sizeMessage||'');
@@ -689,7 +559,6 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    }catch(error){showToast(error.response?.data?.error||error.message||'Update failed','error');}
   };
   const saveUpdate=async()=>{
-   if(isAutoReadPending('update')){showToast('Please wait for document reading to finish.','error');return;}
    if(dateRangeOrderInvalid(update.validFrom,update.validTo)){showToast('Valid To must be after Valid From','error');return;}
    if(!validDateRangeInput(update.validFrom,update.validTo)){showToast('Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.','error');return;}
    const duplicate=findVehicleDocumentDuplicate(items,vehicleUpdateDuplicateChecks(update),row?._id);
@@ -707,7 +576,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
     data.append('chassisNumber',update.chassisNumber);data.append('engineNumber',update.engineNumber);
     data.append('fuelType',update.fuelType);data.append('unladenWeightKgs',update.unladenWeightKgs);data.append('ladenGvWeightKgs',update.ladenGvWeightKgs);
     if(update.file){
-     const prepared=await prepareUpload(update.file,{maxSize:10*1024*1024});data.append('file',prepared.file,prepared.file.name);
+     const prepared=await prepareUpload(update.file);data.append('file',prepared.file,prepared.file.name);
      data.append('originalSize',String(prepared.originalSize));data.append('sizeMessage',prepared.sizeMessage||'');
     }
     await axios.put(`/document-registry/vehicle-documents/${row._id}`,data,{headers:{'Content-Type':'multipart/form-data'}});
@@ -730,7 +599,6 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    }
   };
   const openHistoryEdit=version=>{
-   clearAutoReadContext('history-edit');
    setHistoryEditVersion(version);
    setHistoryEdit({
     number:version.number||'',receiptNumber:row?.tax?.receiptNumber||'',
@@ -742,13 +610,11 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    setHistoryEditOpen(true);
   };
   const saveHistoryEdit=async()=>{
-   if(isAutoReadPending('history-edit')){showToast('Please wait for document reading to finish.','error');return;}
    const historySection=historyEditVersion?.certificateType;
-   const strictDateRange=Boolean(extractionFields[historySection]);
-   if(strictDateRange&&dateRangeOrderInvalid(historyEdit.validFrom,historyEdit.validTo)){
+   if(dateRangeOrderInvalid(historyEdit.validFrom,historyEdit.validTo)){
     showToast('Valid To must be after Valid From','error');return;
    }
-   if(!validDateRangeInput(historyEdit.validFrom,historyEdit.validTo,{allowSameDate:!strictDateRange})){
+   if(!validDateRangeInput(historyEdit.validFrom,historyEdit.validTo)){
     showToast('Enter valid dd-mmm-yyyy dates, with Valid To on or after Valid From.','error');return;
    }
    const duplicateChecks=[
@@ -789,7 +655,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      data.append('ladenGvWeightKgs',historyEdit.ladenGvWeightKgs);
     }
     if(historyEdit.file){
-     const prepared=await prepareUpload(historyEdit.file,{maxSize:10*1024*1024});
+     const prepared=await prepareUpload(historyEdit.file);
      data.append('file',prepared.file,prepared.file.name);
      data.append('originalSize',String(prepared.originalSize));
      data.append('sizeMessage',prepared.sizeMessage||'');
@@ -814,13 +680,9 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
   };
   const normalizedSearch=search.trim().toLowerCase();
   const updateSection=update.certificateType;
-  const updateLabel=certificateTypes.find(([key])=>key===updateSection)?.[1]||updateSection;
-  const updateRead=getAutoRead('update',updateSection);
   const updateRangeError=dateRangeOrderInvalid(update.validFrom,update.validTo)?'Valid To must be after Valid From':'';
-  const renewalRead=getAutoRead('renewal',renewalType);
   const renewalRangeError=dateRangeOrderInvalid(renewalForm.validFrom,renewalForm.validTo)?'Valid To must be after Valid From':'';
   const historyEditSection=historyEditVersion?.certificateType||'';
-  const historyEditRead=getAutoRead('history-edit',historyEditSection);
   const historyEditRangeError=dateRangeOrderInvalid(historyEdit.validFrom,historyEdit.validTo)?'Valid To must be after Valid From':'';
   const selectedVehicleKey=vehicleNumberKey(selectedVehicle?.vehicleNumber);
   const filtered=items.filter(item=>{
@@ -864,7 +726,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    XLSX.writeFile(wb,`Vehicle_Doc_History_${formatDateDDMMMYYYY(indiaTodayIso())}.xls`,{bookType:'biff8'});
   };
   return <>
-   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{clearAutoReadContext('add');setForm({...empty(),vehicleNumber:selectedVehicle?.vehicleNumber||''});setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
+   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm({...empty(),vehicleNumber:selectedVehicle?.vehicleNumber||''});setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
    <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search vehicle documents" value={search} onChange={e=>setSearch(e.target.value)} /></div><AnimatedButton variant="ghost" onClick={download} aria-label="Download Excel"><Download/> Download</AnimatedButton></div>
    <Table headers={['Vehicle / Chassis / Engine','Registration','Insurance','Fitness','State Permit','National Permit','Tax','PUC','Action']}
     rows={filtered.map(item=>{
@@ -877,201 +739,181 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
        :<AnimatedButton variant="blue" onClick={()=>openUpdate(item)}><Edit3 size={16}/></AnimatedButton>)}{isAdmin&&<AnimatedButton variant="red" onClick={()=>{setDeleteText('');setDeleteTarget(item)}}><Trash2 size={16}/></AnimatedButton>}</div>
      ];
     })}/>
-   <Modal open={addOpen} onClose={()=>setAddOpen(false)} title="Add Vehicle Document" size="lg">
-    <div className="form-grid">
+   <Modal open={addOpen} onClose={()=>setAddOpen(false)} title="Add Vehicle Document" size="document">
+    <div className="form-grid vehicle-document-form-grid">
      <label className="span-2">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/></label>
      <label>Fuel Type<select value={form.fuelType} onChange={e=>setForm({...form,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
     </div>
     {certificateTypes.map(([key,label])=>{
-     const state=getAutoRead('add',key);
+
      const rangeError=dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]);
      return <div className="certificate-section" key={key}><h3>{label} Certificate</h3>
-      <DocumentUploadReview sectionLabel={`${label} Certificate`} file={form.files[key]}
-       onFileChange={file=>selectDocumentFile('add',key,file,form,setForm)}
-       onReRead={()=>readVehicleDocument('add',key,form.files[key],form,setForm)}
-       onClear={()=>clearAutoFilledFields('add',key,setForm)} readState={state}
-       canAutoRead={Boolean(extractionFields[key])} AnimatedButton={AnimatedButton}>
-       <div className="form-grid">
+      <DocumentUploadFields file={form.files[key]}
+       onFileChange={file=>selectDocumentFile('add',key,file,setForm)}>
+       <div className="form-grid vehicle-document-form-grid">
         {key==='registration'&&<>
-         <AutoFillField label="Chassis Number" value={form.chassisNumber} fieldMeta={state.fields?.chassisNumber}>
+         <DocumentField label="Chassis Number">
           <input value={form.chassisNumber} onChange={event=>{
            setForm({...form,chassisNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-           markAutoFieldEdited('add','registration','chassisNumber');
+
           }}/>
-         </AutoFillField>
-         <AutoFillField label="Engine Number" value={form.engineNumber} fieldMeta={state.fields?.engineNumber}>
+         </DocumentField>
+         <DocumentField label="Engine Number">
           <input value={form.engineNumber} onChange={event=>{
            setForm({...form,engineNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-           markAutoFieldEdited('add','registration','engineNumber');
+
           }}/>
-         </AutoFillField>
-         <AutoFillField label="Unladen Weight (Kgs)" value={form.unladenWeightKgs} fieldMeta={state.fields?.unladenWeightKgs}>
+         </DocumentField>
+         <DocumentField label="Unladen Weight (Kgs)">
           <input type="number" min="0.000001" step="any" inputMode="decimal" value={form.unladenWeightKgs}
-           onChange={event=>{setForm({...form,unladenWeightKgs:event.target.value});markAutoFieldEdited('add','registration','unladenWeightKgs')}}/>
-         </AutoFillField>
-         <AutoFillField label="Laden / GV Weight (Kgs)" value={form.ladenGvWeightKgs} fieldMeta={state.fields?.ladenGvWeightKgs}>
+           onChange={event=>{setForm({...form,unladenWeightKgs:event.target.value})}}/>
+         </DocumentField>
+         <DocumentField label="Laden / GV Weight (Kgs)">
           <input type="number" min="0.000001" step="any" inputMode="decimal" value={form.ladenGvWeightKgs}
-           onChange={event=>{setForm({...form,ladenGvWeightKgs:event.target.value});markAutoFieldEdited('add','registration','ladenGvWeightKgs')}}/>
-         </AutoFillField>
+           onChange={event=>{setForm({...form,ladenGvWeightKgs:event.target.value})}}/>
+         </DocumentField>
          <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(form.unladenWeightKgs,form.ladenGvWeightKgs)}/></label>
         </>}
-        {certificateNumberLabels[key]&&<AutoFillField label={certificateNumberLabels[key]}
-         value={form[`${key}Number`]} fieldMeta={state.fields?.[extractionTargetField('add',key,'number')]}>
+        {certificateNumberLabels[key]&&<DocumentField className="vehicle-document-number-field" label={certificateNumberLabels[key]}>
          <input value={form[`${key}Number`]} onChange={event=>{
           setForm({...form,[`${key}Number`]:event.target.value});
-          markAutoFieldEdited('add',key,'number');
+
          }} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(key),form[`${key}Number`])}/>
-        </AutoFillField>}
-        {key==='tax'&&<AutoFillField label="Receipt No." value={form.taxReceiptNumber} fieldMeta={state.fields?.taxReceiptNumber}>
+        </DocumentField>}
+        {key==='tax'&&<DocumentField className="vehicle-document-number-field" label="Receipt No.">
          <input value={form.taxReceiptNumber} onChange={event=>{
           setForm({...form,taxReceiptNumber:event.target.value});
-          markAutoFieldEdited('add','tax','receiptNumber');
+
          }} onBlur={()=>warnDuplicate('receiptNumber',form.taxReceiptNumber)}/>
-        </AutoFillField>}
-        <AutoFillField label="Valid From" value={form[`${key}ValidFrom`]}
-         fieldMeta={state.fields?.[extractionTargetField('add',key,'validFrom')]}>
+        </DocumentField>}
+        <DocumentField label="Valid From">
          <DateInput value={form[`${key}ValidFrom`]} onChange={value=>{
-          setForm({...form,[`${key}ValidFrom`]:value});markAutoFieldEdited('add',key,'validFrom');
+          setForm({...form,[`${key}ValidFrom`]:value});
          }}/>
-        </AutoFillField>
-        <AutoFillField label="Valid To" value={form[`${key}ValidTo`]}
-         fieldMeta={state.fields?.[extractionTargetField('add',key,'validTo')]}>
+        </DocumentField>
+        <DocumentField label="Valid To">
          <DateInput value={form[`${key}ValidTo`]} rangeError={rangeError?'Valid To must be after Valid From':''}
-          onChange={value=>{setForm({...form,[`${key}ValidTo`]:value});markAutoFieldEdited('add',key,'validTo')}}/>
-        </AutoFillField>
+          onChange={value=>{setForm({...form,[`${key}ValidTo`]:value})}}/>
+        </DocumentField>
        </div>
        {key==='registration'&&weightRangeInvalid(form)&&<div className="vehicle-document-validation-error">Laden / GV Weight must be greater than Unladen Weight.</div>}
-      </DocumentUploadReview>
+      </DocumentUploadFields>
      </div>;
     })}
     <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setAddOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveAdd}>Save</AnimatedButton></div>
    </Modal>
-   <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Vehicle Document" size="lg">
+   <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Vehicle Document" size="document">
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
-    <label>Certificate Type<select value={update.certificateType} onChange={event=>changeCertificateType(event.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
-    <DocumentUploadReview sectionLabel={`${updateLabel} Certificate`} file={update.file}
-     onFileChange={file=>selectDocumentFile('update',updateSection,file,update,setUpdate)}
-     onReRead={()=>readVehicleDocument('update',updateSection,update.file,update,setUpdate)}
-     onClear={()=>clearAutoFilledFields('update',updateSection,setUpdate)}
-     readState={updateRead} canAutoRead={Boolean(extractionFields[updateSection])}
-     AnimatedButton={AnimatedButton}>
-     <div className="form-grid">
-      {certificateNumberLabels[updateSection]&&<AutoFillField label={certificateNumberLabels[updateSection]}
-       value={update.number} fieldMeta={updateRead.fields?.[extractionTargetField('update',updateSection,'number')]}>
+    <label className="vehicle-document-type-field">Certificate Type<select value={update.certificateType} onChange={event=>changeCertificateType(event.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
+    <DocumentUploadFields file={update.file}
+     onFileChange={file=>selectDocumentFile('update',updateSection,file,setUpdate)}>
+     <div className="form-grid vehicle-document-form-grid">
+      {certificateNumberLabels[updateSection]&&<DocumentField className="vehicle-document-number-field" label={certificateNumberLabels[updateSection]}>
        <input value={update.number} onChange={event=>{
-        setUpdate({...update,number:event.target.value});markAutoFieldEdited('update',updateSection,'number');
+        setUpdate({...update,number:event.target.value});
        }} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(updateSection),update.number,row?._id)}/>
-      </AutoFillField>}
-      {updateSection==='tax'&&<AutoFillField label="Receipt No." value={update.receiptNumber} fieldMeta={updateRead.fields?.receiptNumber}>
+      </DocumentField>}
+      {updateSection==='tax'&&<DocumentField className="vehicle-document-number-field" label="Receipt No.">
        <input value={update.receiptNumber} onChange={event=>{
-        setUpdate({...update,receiptNumber:event.target.value});markAutoFieldEdited('update','tax','receiptNumber');
+        setUpdate({...update,receiptNumber:event.target.value});
        }} onBlur={()=>warnDuplicate('receiptNumber',update.receiptNumber,row?._id)}/>
-      </AutoFillField>}
-      <AutoFillField label="Valid From" value={update.validFrom}
-       fieldMeta={updateRead.fields?.[extractionTargetField('update',updateSection,'validFrom')]}>
+      </DocumentField>}
+      <DocumentField label="Valid From">
        <DateInput value={update.validFrom} onChange={value=>{
-        setUpdate({...update,validFrom:value});markAutoFieldEdited('update',updateSection,'validFrom');
+        setUpdate({...update,validFrom:value});
        }}/>
-      </AutoFillField>
-      <AutoFillField label="Valid To" value={update.validTo}
-       fieldMeta={updateRead.fields?.[extractionTargetField('update',updateSection,'validTo')]}>
+      </DocumentField>
+      <DocumentField label="Valid To">
        <DateInput value={update.validTo} rangeError={updateRangeError} onChange={value=>{
-        setUpdate({...update,validTo:value});markAutoFieldEdited('update',updateSection,'validTo');
+        setUpdate({...update,validTo:value});
        }}/>
-      </AutoFillField>
+      </DocumentField>
       {updateSection==='registration'&&<>
-       <AutoFillField label="Chassis Number" value={update.chassisNumber} fieldMeta={updateRead.fields?.chassisNumber}>
+       <DocumentField label="Chassis Number">
         <input value={update.chassisNumber} onChange={event=>{
          setUpdate({...update,chassisNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-         markAutoFieldEdited('update','registration','chassisNumber');
+
         }}/>
-       </AutoFillField>
-       <AutoFillField label="Engine Number" value={update.engineNumber} fieldMeta={updateRead.fields?.engineNumber}>
+       </DocumentField>
+       <DocumentField label="Engine Number">
         <input value={update.engineNumber} onChange={event=>{
          setUpdate({...update,engineNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-         markAutoFieldEdited('update','registration','engineNumber');
+
         }}/>
-       </AutoFillField>
-       <AutoFillField label="Unladen Weight (Kgs)" value={update.unladenWeightKgs} fieldMeta={updateRead.fields?.unladenWeightKgs}>
+       </DocumentField>
+       <DocumentField label="Unladen Weight (Kgs)">
         <input type="number" min="0.000001" step="any" inputMode="decimal" value={update.unladenWeightKgs}
-         onChange={event=>{setUpdate({...update,unladenWeightKgs:event.target.value});markAutoFieldEdited('update','registration','unladenWeightKgs')}}/>
-       </AutoFillField>
-       <AutoFillField label="Laden / GV Weight (Kgs)" value={update.ladenGvWeightKgs} fieldMeta={updateRead.fields?.ladenGvWeightKgs}>
+         onChange={event=>{setUpdate({...update,unladenWeightKgs:event.target.value})}}/>
+       </DocumentField>
+       <DocumentField label="Laden / GV Weight (Kgs)">
         <input type="number" min="0.000001" step="any" inputMode="decimal" value={update.ladenGvWeightKgs}
-         onChange={event=>{setUpdate({...update,ladenGvWeightKgs:event.target.value});markAutoFieldEdited('update','registration','ladenGvWeightKgs')}}/>
-       </AutoFillField>
+         onChange={event=>{setUpdate({...update,ladenGvWeightKgs:event.target.value})}}/>
+       </DocumentField>
       </>}
       <label>Fuel Type<select value={update.fuelType} onChange={event=>setUpdate({...update,fuelType:event.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
       {updateSection==='registration'&&<label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(update.unladenWeightKgs,update.ladenGvWeightKgs)}/></label>}
      </div>
      {updateSection==='registration'&&weightRangeInvalid(update)&&<div className="vehicle-document-validation-error">Laden / GV Weight must be greater than Unladen Weight.</div>}
-    </DocumentUploadReview>
+    </DocumentUploadFields>
     <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
    </Modal>
-   <Modal open={renewalOpen} onClose={()=>setRenewalOpen(false)} title="Update Expiring Certificate" size="md">
+   <Modal open={renewalOpen} onClose={()=>setRenewalOpen(false)} title="Update Expiring Certificate" size="document">
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
-    <div className="form-grid">
+    <div className="form-grid vehicle-document-form-grid">
      <label>Update Type<select value={renewalType} onChange={event=>{
       setRenewalType(event.target.value);
-      clearAutoReadContext('renewal');
       setRenewalForm({number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
      }}><option value="">Select document type</option>{expiringCertificateTypes(row).map(([key,label])=><option key={key} value={key}>{label} Certificate</option>)}</select></label>
     </div>
-    {renewalType&&<DocumentUploadReview sectionLabel={`${certificateTypes.find(([key])=>key===renewalType)?.[1]||renewalType} Certificate`}
-     file={renewalForm.file} onFileChange={file=>selectDocumentFile('renewal',renewalType,file,renewalForm,setRenewalForm)}
-     onReRead={()=>readVehicleDocument('renewal',renewalType,renewalForm.file,renewalForm,setRenewalForm)}
-     onClear={()=>clearAutoFilledFields('renewal',renewalType,setRenewalForm)} readState={renewalRead}
-     canAutoRead={Boolean(extractionFields[renewalType])} AnimatedButton={AnimatedButton}>
-     <div className="form-grid">
-      {certificateNumberLabels[renewalType]&&<AutoFillField label={certificateNumberLabels[renewalType]}
-       value={renewalForm.number} fieldMeta={renewalRead.fields?.[extractionTargetField('renewal',renewalType,'number')]}>
+    {renewalType&&<DocumentUploadFields
+     file={renewalForm.file} onFileChange={file=>selectDocumentFile('renewal',renewalType,file,setRenewalForm)}>
+     <div className="form-grid vehicle-document-form-grid">
+      {certificateNumberLabels[renewalType]&&<DocumentField className="vehicle-document-number-field" label={certificateNumberLabels[renewalType]}>
        <input value={renewalForm.number} onChange={event=>{
-        setRenewalForm({...renewalForm,number:event.target.value});markAutoFieldEdited('renewal',renewalType,'number');
+        setRenewalForm({...renewalForm,number:event.target.value});
        }} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(renewalType),renewalForm.number,row?._id)}/>
-      </AutoFillField>}
-      {renewalType==='tax'&&<AutoFillField label="Receipt No." value={renewalForm.receiptNumber} fieldMeta={renewalRead.fields?.receiptNumber}>
+      </DocumentField>}
+      {renewalType==='tax'&&<DocumentField className="vehicle-document-number-field" label="Receipt No.">
        <input value={renewalForm.receiptNumber} onChange={event=>{
-        setRenewalForm({...renewalForm,receiptNumber:event.target.value});markAutoFieldEdited('renewal','tax','receiptNumber');
+        setRenewalForm({...renewalForm,receiptNumber:event.target.value});
        }} onBlur={()=>warnDuplicate('receiptNumber',renewalForm.receiptNumber,row?._id)}/>
-      </AutoFillField>}
-      <AutoFillField label="Valid From" value={renewalForm.validFrom}
-       fieldMeta={renewalRead.fields?.[extractionTargetField('renewal',renewalType,'validFrom')]}>
+      </DocumentField>}
+      <DocumentField label="Valid From">
        <DateInput value={renewalForm.validFrom} onChange={value=>{
-        setRenewalForm({...renewalForm,validFrom:value});markAutoFieldEdited('renewal',renewalType,'validFrom');
+        setRenewalForm({...renewalForm,validFrom:value});
        }}/>
-      </AutoFillField>
-      <AutoFillField label="Valid To" value={renewalForm.validTo}
-       fieldMeta={renewalRead.fields?.[extractionTargetField('renewal',renewalType,'validTo')]}>
+      </DocumentField>
+      <DocumentField label="Valid To">
        <DateInput value={renewalForm.validTo} rangeError={renewalRangeError} onChange={value=>{
-        setRenewalForm({...renewalForm,validTo:value});markAutoFieldEdited('renewal',renewalType,'validTo');
+        setRenewalForm({...renewalForm,validTo:value});
        }}/>
-      </AutoFillField>
+      </DocumentField>
       {renewalType==='registration'&&<>
-       <AutoFillField label="Chassis Number" value={renewalForm.chassisNumber} fieldMeta={renewalRead.fields?.chassisNumber}>
+       <DocumentField label="Chassis Number">
         <input value={renewalForm.chassisNumber} onChange={event=>{
          setRenewalForm({...renewalForm,chassisNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-         markAutoFieldEdited('renewal','registration','chassisNumber');
+
         }}/>
-       </AutoFillField>
-       <AutoFillField label="Engine Number" value={renewalForm.engineNumber} fieldMeta={renewalRead.fields?.engineNumber}>
+       </DocumentField>
+       <DocumentField label="Engine Number">
         <input value={renewalForm.engineNumber} onChange={event=>{
          setRenewalForm({...renewalForm,engineNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-         markAutoFieldEdited('renewal','registration','engineNumber');
+
         }}/>
-       </AutoFillField>
-       <AutoFillField label="Unladen Weight (Kgs)" value={renewalForm.unladenWeightKgs} fieldMeta={renewalRead.fields?.unladenWeightKgs}>
+       </DocumentField>
+       <DocumentField label="Unladen Weight (Kgs)">
         <input type="number" min="0.000001" step="any" inputMode="decimal" value={renewalForm.unladenWeightKgs}
-         onChange={event=>{setRenewalForm({...renewalForm,unladenWeightKgs:event.target.value});markAutoFieldEdited('renewal','registration','unladenWeightKgs')}}/>
-       </AutoFillField>
-       <AutoFillField label="Laden / GV Weight (Kgs)" value={renewalForm.ladenGvWeightKgs} fieldMeta={renewalRead.fields?.ladenGvWeightKgs}>
+         onChange={event=>{setRenewalForm({...renewalForm,unladenWeightKgs:event.target.value})}}/>
+       </DocumentField>
+       <DocumentField label="Laden / GV Weight (Kgs)">
         <input type="number" min="0.000001" step="any" inputMode="decimal" value={renewalForm.ladenGvWeightKgs}
-         onChange={event=>{setRenewalForm({...renewalForm,ladenGvWeightKgs:event.target.value});markAutoFieldEdited('renewal','registration','ladenGvWeightKgs')}}/>
-       </AutoFillField>
+         onChange={event=>{setRenewalForm({...renewalForm,ladenGvWeightKgs:event.target.value})}}/>
+       </DocumentField>
        <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(renewalForm.unladenWeightKgs,renewalForm.ladenGvWeightKgs)}/></label>
       </>}
      </div>
      {renewalType==='registration'&&weightRangeInvalid(renewalForm)&&<div className="vehicle-document-validation-error">Laden / GV Weight must be greater than Unladen Weight.</div>}
-    </DocumentUploadReview>}
+    </DocumentUploadFields>}
     <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setRenewalOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveRenewal}>Save</AnimatedButton></div>
    </Modal>
    <Modal open={historyOpen} onClose={()=>setHistoryOpen(false)} title="Document History" size="lg">
@@ -1084,61 +926,56 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
       ...(isAdmin?[<AnimatedButton key="remove" variant="red" onClick={()=>{setHistoryDeleteText('');setHistoryVersionTarget(v)}}><Trash2 size={16}/></AnimatedButton>]:[])
     ])}/>
    </Modal>
-    <Modal open={historyEditOpen} onClose={()=>setHistoryEditOpen(false)} title="Edit Document History" size="md">
+    <Modal open={historyEditOpen} onClose={()=>setHistoryEditOpen(false)} title="Edit Document History" size="document">
      <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
-     <DocumentUploadReview sectionLabel={`${certificateTypes.find(([key])=>key===historyEditSection)?.[1]||historyEditSection} Certificate`}
-      file={historyEdit.file} onFileChange={file=>selectDocumentFile('history-edit',historyEditSection,file,historyEdit,setHistoryEdit)}
-      onReRead={()=>readVehicleDocument('history-edit',historyEditSection,historyEdit.file,historyEdit,setHistoryEdit)}
-      onClear={()=>clearAutoFilledFields('history-edit',historyEditSection,setHistoryEdit)}
-      readState={historyEditRead} canAutoRead={Boolean(extractionFields[historyEditSection])}
-      AnimatedButton={AnimatedButton}>
-      <div className="form-grid">
-       <AutoFillField label={certificateNumberLabels[historyEditSection]||'Number'} value={historyEdit.number}
-        fieldMeta={historyEditRead.fields?.number}>
+     <DocumentUploadFields
+      file={historyEdit.file} onFileChange={file=>selectDocumentFile('history-edit',historyEditSection,file,setHistoryEdit)}>
+      <div className="form-grid vehicle-document-form-grid">
+       <DocumentField className="vehicle-document-number-field" label={certificateNumberLabels[historyEditSection]||'Number'}>
         <input value={historyEdit.number} onChange={event=>{
-         setHistoryEdit({...historyEdit,number:event.target.value});markAutoFieldEdited('history-edit',historyEditSection,'number');
+         setHistoryEdit({...historyEdit,number:event.target.value});
         }} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(historyEditSection),historyEdit.number,row?._id)}/>
-       </AutoFillField>
-       {historyEditSection==='tax'&&<AutoFillField label="Receipt No." value={historyEdit.receiptNumber} fieldMeta={historyEditRead.fields?.receiptNumber}>
+       </DocumentField>
+       {historyEditSection==='tax'&&<DocumentField className="vehicle-document-number-field" label="Receipt No.">
         <input value={historyEdit.receiptNumber} onChange={event=>{
-         setHistoryEdit({...historyEdit,receiptNumber:event.target.value});markAutoFieldEdited('history-edit','tax','receiptNumber');
+         setHistoryEdit({...historyEdit,receiptNumber:event.target.value});
         }} onBlur={()=>warnDuplicate('receiptNumber',historyEdit.receiptNumber,row?._id)}/>
-       </AutoFillField>}
-       <AutoFillField label="Valid From" value={historyEdit.validFrom} fieldMeta={historyEditRead.fields?.validFrom}>
+       </DocumentField>}
+       <DocumentField label="Valid From">
         <DateInput value={historyEdit.validFrom} onChange={value=>{
-         setHistoryEdit({...historyEdit,validFrom:value});markAutoFieldEdited('history-edit',historyEditSection,'validFrom');
+         setHistoryEdit({...historyEdit,validFrom:value});
         }}/>
-       </AutoFillField>
-       <AutoFillField label="Valid To" value={historyEdit.validTo} fieldMeta={historyEditRead.fields?.validTo}>
+       </DocumentField>
+       <DocumentField label="Valid To">
         <DateInput value={historyEdit.validTo} rangeError={historyEditRangeError} onChange={value=>{
-         setHistoryEdit({...historyEdit,validTo:value});markAutoFieldEdited('history-edit',historyEditSection,'validTo');
+         setHistoryEdit({...historyEdit,validTo:value});
         }}/>
-       </AutoFillField>
+       </DocumentField>
        {historyEditSection==='registration'&&<>
-        <AutoFillField label="Chassis Number" value={historyEdit.chassisNumber} fieldMeta={historyEditRead.fields?.chassisNumber}>
+        <DocumentField label="Chassis Number">
          <input value={historyEdit.chassisNumber} onChange={event=>{
           setHistoryEdit({...historyEdit,chassisNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-          markAutoFieldEdited('history-edit','registration','chassisNumber');
+
          }}/>
-        </AutoFillField>
-        <AutoFillField label="Engine Number" value={historyEdit.engineNumber} fieldMeta={historyEditRead.fields?.engineNumber}>
+        </DocumentField>
+        <DocumentField label="Engine Number">
          <input value={historyEdit.engineNumber} onChange={event=>{
           setHistoryEdit({...historyEdit,engineNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
-          markAutoFieldEdited('history-edit','registration','engineNumber');
+
          }}/>
-        </AutoFillField>
-        <AutoFillField label="Unladen Weight (Kgs)" value={historyEdit.unladenWeightKgs} fieldMeta={historyEditRead.fields?.unladenWeightKgs}>
+        </DocumentField>
+        <DocumentField label="Unladen Weight (Kgs)">
          <input type="number" min="0.000001" step="any" inputMode="decimal" value={historyEdit.unladenWeightKgs}
-          onChange={event=>{setHistoryEdit({...historyEdit,unladenWeightKgs:event.target.value});markAutoFieldEdited('history-edit','registration','unladenWeightKgs')}}/>
-        </AutoFillField>
-        <AutoFillField label="Laden / GV Weight (Kgs)" value={historyEdit.ladenGvWeightKgs} fieldMeta={historyEditRead.fields?.ladenGvWeightKgs}>
+          onChange={event=>{setHistoryEdit({...historyEdit,unladenWeightKgs:event.target.value})}}/>
+        </DocumentField>
+        <DocumentField label="Laden / GV Weight (Kgs)">
          <input type="number" min="0.000001" step="any" inputMode="decimal" value={historyEdit.ladenGvWeightKgs}
-          onChange={event=>{setHistoryEdit({...historyEdit,ladenGvWeightKgs:event.target.value});markAutoFieldEdited('history-edit','registration','ladenGvWeightKgs')}}/>
-        </AutoFillField>
+          onChange={event=>{setHistoryEdit({...historyEdit,ladenGvWeightKgs:event.target.value})}}/>
+        </DocumentField>
        </>}
       </div>
       {historyEditSection==='registration'&&weightRangeInvalid(historyEdit)&&<div className="vehicle-document-validation-error">Laden / GV Weight must be greater than Unladen Weight.</div>}
-     </DocumentUploadReview>
+     </DocumentUploadFields>
      <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setHistoryEditOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveHistoryEdit}>Save</AnimatedButton></div>
     </Modal>
    <Modal open={Boolean(deleteTarget)} onClose={()=>setDeleteTarget(null)} title="Delete Vehicle Document">
@@ -1277,15 +1114,16 @@ export function DriverRegisterTab({user,Modal,AnimatedButton,Table}) {
      <label className="span-2">Upload DL<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setForm({...form,file:e.target.files?.[0]||null})}/></label>
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setAddOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveAdd}>Save</AnimatedButton></div>
    </Modal>
-   <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Driver" size="lg">
-    <div className="form-grid">
+   <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Driver" size="document">
+    <div className="form-grid vehicle-document-form-grid">
      <label>Driver Full Name<input value={update.fullName} onChange={e=>setUpdate({...update,fullName:e.target.value})}/></label>
      <label>DOB<DateInput value={update.dob} onChange={value=>setUpdate({...update,dob:value})}/></label>
-     <label>Driving Licence Number<input value={update.drivingLicenceNumber} onChange={e=>setUpdate({...update,drivingLicenceNumber:e.target.value})} onBlur={()=>warnDuplicate(update.drivingLicenceNumber,row?._id)}/></label>
+     <label className="vehicle-document-number-field">Driving Licence Number<input value={update.drivingLicenceNumber} onChange={e=>setUpdate({...update,drivingLicenceNumber:e.target.value})} onBlur={()=>warnDuplicate(update.drivingLicenceNumber,row?._id)}/></label>
      <label>Licence Type<select value={update.licenceType} onChange={e=>changeLicenceType(e.target.value)}><option>Transport</option><option>Non-Transport</option></select></label>
      <label>Valid From<DateInput value={update.validFrom} onChange={value=>setUpdate({...update,validFrom:value})}/></label>
      <label>Valid To<DateInput value={update.validTo} onChange={value=>setUpdate({...update,validTo:value})}/></label>
-     <label className="span-2">Upload DL<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setUpdate({...update,file:e.target.files?.[0]||null})}/></label>
+     <label className="span-2 vehicle-document-upload"><span>{update.file?'Replace DL document':'Upload DL document'} (PDF, JPG, PNG; max 4 MB)</span><input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setUpdate({...update,file:e.target.files?.[0]||null})}/></label>
+     {update.file&&<div className="vehicle-document-file-name">{update.file.name}</div>}
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
    </Modal>
    <Modal open={historyOpen} onClose={()=>setHistoryOpen(false)} title="DL Document History" size="lg">

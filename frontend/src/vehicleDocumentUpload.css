@@ -1,0 +1,28 @@
+.app-modal.app-modal.modal-document{width:min(100%,600px);max-height:none;overflow:visible}
+.app-modal.modal-document .modal-body{overflow-y:visible}
+.vehicle-document-fields{width:100%;min-width:0}
+.vehicle-document-fieldset{min-width:0;margin:0;padding:0;border:0}
+.app-modal.modal-document .vehicle-document-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;min-width:0}
+.vehicle-document-form-grid>label{min-width:0;width:100%;margin:0;white-space:nowrap}
+.vehicle-document-form-grid input,.vehicle-document-form-grid select{width:100%;min-width:0;box-sizing:border-box;font-size:15px}
+.app-modal.modal-document .vehicle-document-form-grid .vehicle-document-number-field{grid-column:1/-1}
+.app-modal.modal-document .vehicle-document-form-grid .date-picker{width:100%;min-width:150px}
+.app-modal.modal-document .date-picker-control input{min-width:0;padding-right:10px}
+.app-modal.modal-document .vehicle-document-type-field{display:flex;width:100%;min-width:0;flex-direction:column;gap:8px;white-space:nowrap}
+.app-modal.modal-document .vehicle-document-type-field select{width:100%;min-width:0;box-sizing:border-box}
+.vehicle-document-upload{display:flex;width:100%;min-width:0;min-height:42px;box-sizing:border-box;align-items:center;justify-content:center;margin-top:12px;padding:8px 12px;border:1px dashed #94a3b8;border-radius:10px;background:#f8fafc;color:#334155;font-size:13px;font-weight:700;cursor:pointer}
+.vehicle-document-upload:hover{border-color:#2563eb;color:#1d4ed8}
+.vehicle-document-upload input{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.vehicle-document-upload:focus-within{outline:2px solid #2563eb;outline-offset:2px}
+.vehicle-document-file-name{overflow:hidden;margin-top:6px;color:#64748b;font-size:12px;text-overflow:ellipsis;white-space:nowrap}
+.vehicle-document-form-grid .vehicle-document-file-name{grid-column:1/-1}
+.vehicle-document-validation-error{margin-top:8px;color:#b91c1c;font-size:13px;font-weight:700}
+:root[data-theme=dark] .vehicle-document-upload{border-color:#475569;background:#111827;color:#e5e7eb}
+:root[data-theme=dark] .vehicle-document-file-name{color:#94a3b8}
+@media(max-width:640px){
+ .app-modal.app-modal.modal-document{width:95vw;max-height:95vh;max-height:95dvh;overflow:hidden}
+ .app-modal.modal-document .modal-body{max-height:calc(95vh - 66px);max-height:calc(95dvh - 66px);overflow-y:auto}
+ .app-modal.modal-document .vehicle-document-form-grid{grid-template-columns:minmax(0,1fr)}
+ .app-modal.modal-document .vehicle-document-form-grid .vehicle-document-number-field{grid-column:auto}
+ .app-modal.modal-document .vehicle-document-form-grid .date-picker{min-width:0}
+}
