@@ -10,6 +10,10 @@ const certificateTypes=[
  ['registration','Registration'],['insurance','Insurance'],['fitness','Fitness'],
  ['statePermit','State Permit'],['nationalPermit','National Permit'],['tax','Tax'],['puc','PUC']
 ];
+const certificateNumberLabels={
+ registration:null,insurance:'Policy Number',fitness:null,statePermit:'Permit No.',
+ nationalPermit:'Permit No.',tax:'Application No.',puc:'Certificate Number'
+};
 
 function showToast(text,type='success'){
  window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
@@ -222,7 +226,9 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    if(!validPositiveWeights(update)){showToast('Weights must be positive numbers.','error');return;}
    try{
     const data=new FormData();data.append('certificateType',update.certificateType);
-    data.append('number',update.number);data.append('validFrom',update.validFrom);data.append('validTo',update.validTo);
+    data.append('number',certificateNumberLabels[update.certificateType]===null
+     ?row?.[update.certificateType]?.number||''
+     :update.number);data.append('validFrom',update.validFrom);data.append('validTo',update.validTo);
     data.append('chassisNumber',update.chassisNumber);data.append('engineNumber',update.engineNumber);
     data.append('fuelType',update.fuelType);data.append('unladenWeightKgs',update.unladenWeightKgs);data.append('ladenGvWeightKgs',update.ladenGvWeightKgs);
     if(update.file){
@@ -260,20 +266,20 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
   const download=()=>{
    const headers=[
     'Vehicle Number','Engine Number','Chassis Number',
-    'Registration Certificate Number','Registration Valid From','Registration Valid To',
-    'Insurance Certificate Number','Insurance Valid From','Insurance Valid To',
-    'Fitness Certificate Number','Fitness Valid From','Fitness Valid To',
-    'State Permit Certificate Number','State Permit Valid From','State Permit Valid To',
-    'National Permit Certificate Number','National Permit Valid From','National Permit Valid To',
-    'Tax Certificate Number','Tax Valid From','Tax Valid To',
+    'Registration Valid From','Registration Valid To',
+    'Policy Number','Insurance Valid From','Insurance Valid To',
+    'Fitness Valid From','Fitness Valid To',
+    'Permit No.','State Permit Valid From','State Permit Valid To',
+    'Permit No.','National Permit Valid From','National Permit Valid To',
+    'Application No.','Tax Valid From','Tax Valid To',
     'PUC Certificate Number','PUC Valid From','PUC Valid To',
     'Fuel Type','Unladen Weight (Kgs)','Laden/GV Weight (Kgs)','Net Passing Weight (MT)'
    ];
    const data=filtered.map(item=>[
     item.vehicleNumber||'',item.engineNumber||'',item.chassisNumber||'',
-    item.registration?.number||'',item.registration?.validFrom||'',item.registration?.validTo||'',
+    item.registration?.validFrom||'',item.registration?.validTo||'',
     item.insurance?.number||'',item.insurance?.validFrom||'',item.insurance?.validTo||'',
-    item.fitness?.number||'',item.fitness?.validFrom||'',item.fitness?.validTo||'',
+    item.fitness?.validFrom||'',item.fitness?.validTo||'',
     item.statePermit?.number||'',item.statePermit?.validFrom||'',item.statePermit?.validTo||'',
     item.nationalPermit?.number||'',item.nationalPermit?.validFrom||'',item.nationalPermit?.validTo||'',
     item.tax?.number||'',item.tax?.validFrom||'',item.tax?.validTo||'',
@@ -281,7 +287,7 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
     item.fuelType||'',item.unladenWeightKgs??'',item.ladenGvWeightKgs??'',
     item.unladenWeightKgs==null||item.ladenGvWeightKgs==null?'':((item.ladenGvWeightKgs-item.unladenWeightKgs)/1000).toFixed(3)
    ]);
-   const dateColumns=new Set([4,5,7,8,10,11,13,14,16,17,19,20,22,23]);
+   const dateColumns=new Set([3,4,6,7,8,9,11,12,14,15,17,18,20,21]);
    const wb=XLSX.utils.book_new();const ws=createRegistryExportSheet(headers,data,dateColumns);XLSX.utils.book_append_sheet(wb,ws,'Vehicle Doc');
    XLSX.writeFile(wb,`Vehicle_Doc_History_${formatDateDDMMMYYYY(indiaTodayIso())}.xls`,{bookType:'biff8'});
   };
@@ -305,7 +311,7 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
      <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(form.unladenWeightKgs,form.ladenGvWeightKgs)}/></label>
     </div>
     {certificateTypes.map(([key,label])=><div className="certificate-section" key={key}><h3>{label} Certificate</h3><div className="form-grid">
-     <label>Certificate Number<input value={form[`${key}Number`]} onChange={e=>setForm({...form,[`${key}Number`]:e.target.value})}/></label>
+     {certificateNumberLabels[key]&&<label>{certificateNumberLabels[key]}<input value={form[`${key}Number`]} onChange={e=>setForm({...form,[`${key}Number`]:e.target.value})}/></label>}
      <label>Valid From<input type="date" value={form[`${key}ValidFrom`]} onChange={e=>setForm({...form,[`${key}ValidFrom`]:e.target.value})}/></label>
      <label>Valid To<input type="date" value={form[`${key}ValidTo`]} onChange={e=>setForm({...form,[`${key}ValidTo`]:e.target.value})}/></label>
      <label>Upload<input type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={e=>setForm({...form,files:{...form.files,[key]:e.target.files?.[0]||null}})}/></label>
@@ -315,7 +321,7 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Vehicle Document" size="lg">
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
     <div className="form-grid"><label>Certificate Type<select value={update.certificateType} onChange={e=>changeCertificateType(e.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
-     <label>Certificate Number<input value={update.number} onChange={e=>setUpdate({...update,number:e.target.value})}/></label>
+     {certificateNumberLabels[update.certificateType]&&<label>{certificateNumberLabels[update.certificateType]}<input value={update.number} onChange={e=>setUpdate({...update,number:e.target.value})}/></label>}
      <label>Valid From<input type="date" value={update.validFrom} onChange={e=>setUpdate({...update,validFrom:e.target.value})}/></label>
      <label>Valid To<input type="date" value={update.validTo} onChange={e=>setUpdate({...update,validTo:e.target.value})}/></label>
      {update.certificateType==='registration'&&<><label>Chassis Number<input value={update.chassisNumber} onChange={e=>setUpdate({...update,chassisNumber:e.target.value})}/></label><label>Engine Number<input value={update.engineNumber} onChange={e=>setUpdate({...update,engineNumber:e.target.value})}/></label></>}
