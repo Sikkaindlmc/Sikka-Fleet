@@ -19,12 +19,14 @@ function parseRegistryDate(value) {
  return {valid:true,date:new Date(`${dateString}T00:00:00+05:30`)};
 }
 
-function parseRegistryDatePair(validFromInput,validToInput) {
+function parseRegistryDatePair(validFromInput,validToInput,{allowSameDate=false}={}) {
  const from=parseRegistryDate(validFromInput);
  const to=parseRegistryDate(validToInput);
  if (!from.valid||!to.valid) return {error:'Dates must be valid MM/DD/YYYY calendar dates.'};
  if (Boolean(from.date)!==Boolean(to.date)) return {error:'Enter both Valid From and Valid To dates.'};
- if (from.date&&to.date&&to.date<=from.date) return {error:'Valid To must be after Valid From.'};
+ if (from.date&&to.date&&(allowSameDate?to.date<from.date:to.date<=from.date)) {
+  return {error:allowSameDate?'Valid To must be on or after Valid From.':'Valid To must be after Valid From.'};
+ }
  return {values:{validFrom:from.date,validTo:to.date}};
 }
 

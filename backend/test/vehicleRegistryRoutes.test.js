@@ -5,19 +5,22 @@ const createVehicleRegistryRouter=require('../routes/vehicleRegistryRoutes');
 const {parseRegistryDate,parseRegistryDatePair}=require('../services/vehicleRegistryDate');
 const {VehicleDocument}=require('../models');
 
-async function withRouter(models,run,{memoryStorage=false}={}) {
+async function withRouter(models,run,{
+ memoryStorage=false,isAdmin=false,requireAdmin=(req,res,next)=>next()
+}={}) {
  const previousVercel=process.env.VERCEL;
  if(memoryStorage)process.env.VERCEL='1';
  let server;
  try {
   const app=express();
   const auth=(req,res,next)=>{
-   req.user={sub:'user-id',fullName:'Test User'};
+   req.user={sub:'user-id',fullName:'Test User',isAdmin};
    next();
   };
   const permission=()=> (req,res,next)=>next();
+  app.use(express.json());
   app.use('/api/document-registry',createVehicleRegistryRouter({
-   models,auth,permission,requireAdmin:(req,res,next)=>next(),audit:async()=>{}
+   models,auth,permission,requireAdmin,audit:async()=>{}
   }));
   server=app.listen(0,'127.0.0.1');
   await new Promise(resolve=>server.once('listening',resolve));
@@ -38,6 +41,15 @@ function appendDocumentFile(form,field='file'){
 
 function findRecords(records){
  return ()=>({lean:async()=>records});
+}
+
+function dateInputOffset(days){
+ const parts=new Intl.DateTimeFormat('en-CA',{
+  timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'
+ }).formatToParts(new Date());
+ const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,Number(part.value)]));
+ const date=new Date(Date.UTC(values.year,values.month-1,values.day+days));
+ return `${String(date.getUTCMonth()+1).padStart(2,'0')}/${String(date.getUTCDate()).padStart(2,'0')}/${date.getUTCFullYear()}`;
 }
 
 test('persists Tax Receipt No. separately from Application No. on create',async()=>{
@@ -267,6 +279,113 @@ test('registry date ranges reject incomplete and reversed dates',()=>{
  assert.equal(parseRegistryDatePair('12/14/2026','01/05/2027').values.validTo.toISOString(),'2027-01-04T18:30:00.000Z');
  assert.match(parseRegistryDatePair('12/14/2026','').error,/both Valid From and Valid To/);
  assert.match(parseRegistryDatePair('01/05/2027','12/14/2026').error,/after Valid From/);
+ assert.match(parseRegistryDatePair('12/14/2026','12/14/2026').error,/after Valid From/);
+ assert.equal(parseRegistryDatePair('12/14/2026','12/14/2026',{allowSameDate:true}).values.validFrom.toISOString(),'2026-12-13T18:30:00.000Z');
+});
+
+test('history edits allow same-day validity only with an uploaded document',async()=>{
+ let version,saveCalled=false;
+ const document={
+  _id:'vehicle-id',vehicleNumber:'MH12AB1234',
+  insurance:{number:'POL-1',validFrom:null,validTo:null},
+  save:async()=>{saveCalled=true}
+ };
+ const models={
+  VehicleDocument:{find:findRecords([document]),findById:async()=>document,updateOne:async()=>{}},
+  DocumentVersion:{create:async payload=>(version={_id:'new-version-id',...payload})}
+ };
+ await withRouter(models,async url=>{
+  const makeForm=(includeFile,renewal=false)=>{
+   const form=new FormData();
+   form.append('certificateType','insurance');
+   form.append('number','POL-1');
+   form.append('validFrom','12/14/2026');
+   form.append('validTo','12/14/2026');
+   form.append('historyEdit','true');
+   if(renewal)form.append('renewal','true');
+   if(includeFile)appendDocumentFile(form);
+   return form;
+  };
+  const missingFile=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(false)});
+  assert.equal(missingFile.status,400);
+  assert.match((await missingFile.json()).error,/Please upload the document for this change/);
+  assert.equal(saveCalled,false);
+
+  const saved=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(true)});
+  assert.equal(saved.status,200);
+  assert.equal(document.insurance.validFrom.toISOString(),'2026-12-13T18:30:00.000Z');
+  assert.equal(document.insurance.validTo.toISOString(),'2026-12-13T18:30:00.000Z');
+  assert.equal(version.number,'POL-1');
+  const missingRenewalFile=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(false,true)});
+  assert.equal(missingRenewalFile.status,400);
+  assert.match((await missingRenewalFile.json()).error,/Please upload the new certificate/);
+ },{memoryStorage:true});
+});
+
+test('renewal stores a new version, preserves the old file, and clears only that expiry',async()=>{
+ const soonFrom=dateInputOffset(-30),soonTo=dateInputOffset(5),renewedTo=dateInputOffset(365);
+ const oldVersion={
+  _id:'old-insurance-version',ownerType:'vehicle',ownerId:'vehicle-id',certificateType:'insurance',
+  number:'POL-1',validFrom:parseRegistryDate(soonFrom).date,validTo:parseRegistryDate(soonTo).date,
+  fileName:'old-certificate.pdf',mimeType:'application/pdf',storage:'data',
+  dataUrl:`data:application/pdf;base64,${Buffer.from('old-certificate').toString('base64')}`,
+  uploadedBy:'old-user',uploadedByName:'Previous User',uploadDate:new Date('2026-01-01T00:00:00Z')
+ };
+ const document={
+  _id:'vehicle-id',vehicleNumber:'MH12AB1234',
+  insurance:{number:'POL-1',validFrom:oldVersion.validFrom,validTo:oldVersion.validTo,latestVersion:oldVersion._id},
+  tax:{number:'APP-1',validFrom:parseRegistryDate(soonFrom).date,validTo:parseRegistryDate(soonTo).date},
+  save:async()=>{}
+ };
+ const versions=[oldVersion],extendedEvents=[];
+ const models={
+  VehicleDocument:{
+   find:findRecords([document]),findById:async()=>document,
+   updateOne:async(_filter,update)=>{document.insurance.latestVersion=update.$set['insurance.latestVersion'];}
+  },
+  DocumentVersion:{
+   create:async payload=>{
+    const version={_id:'new-insurance-version',...payload};
+    versions.push(version);
+    return version;
+   },
+   find:query=>({sort:()=>({lean:async()=>versions.filter(version=>
+    Object.entries(query).every(([key,value])=>String(version[key])===String(value))
+   )})}),
+   findById:id=>({lean:async()=>versions.find(version=>String(version._id)===String(id))})
+  },
+  DriverRegister:{find:findRecords([])},
+  NotificationEvent:{
+   create:async event=>{extendedEvents.push(event);},
+   find:()=>({sort:()=>({lean:async()=>extendedEvents})})
+  }
+ };
+ await withRouter(models,async url=>{
+  const form=new FormData();
+  form.append('certificateType','insurance');
+  form.append('number','POL-1');
+  form.append('validFrom',soonFrom);
+  form.append('validTo',renewedTo);
+  form.append('historyEdit','true');
+  form.append('renewal','true');
+  appendDocumentFile(form);
+  const updated=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:form});
+  assert.equal(updated.status,200);
+  assert.equal(document.insurance.validTo.toISOString(),parseRegistryDate(renewedTo).date.toISOString());
+  assert.equal(versions.length,2);
+  assert.equal(versions[0].fileName,'old-certificate.pdf');
+
+  const history=await fetch(`${url}/document-history?ownerType=vehicle&ownerId=${document._id}&certificateType=insurance`);
+  assert.equal((await history.json()).items.length,2);
+  const oldFile=await fetch(`${url}/files/${oldVersion._id}`);
+  assert.equal(await oldFile.text(),'old-certificate');
+  const newFile=await fetch(`${url}/files/new-insurance-version`);
+  assert.equal(await newFile.text(),'certificate');
+
+  const notifications=await fetch(`${url}/notifications`);
+  const notificationItems=(await notifications.json()).items;
+  assert.deepEqual(notificationItems.filter(item=>item.kind!=='extended').map(item=>item.certificateType),['tax']);
+ },{memoryStorage:true});
 });
 
 test('Driver Register add and edit store MM/DD/YYYY dates without shifting calendar days',async()=>{
@@ -382,4 +501,36 @@ test('rejects duplicate Driver Register DL numbers on create and edit',async()=>
   assert.equal((await updateResponse.json()).error,'Duplicate entry: this DL Number already exists for driver Existing Driver.');
   assert.equal(saveCalled,false);
  },{memoryStorage:true});
+});
+
+test('requires Administrator role for document history deletion',async()=>{
+ let findByIdCalled=false,deleteCalled=false;
+ const version={
+  _id:'history-version-id',ownerType:'vehicle',ownerId:'vehicle-id',certificateType:'tax',
+  storage:'data',deleteOne:async()=>{deleteCalled=true}
+ };
+ const models={
+  DocumentVersion:{findById:async()=>{findByIdCalled=true;return version}},
+  VehicleDocument:{updateOne:async()=>{}}
+ };
+ const requireAdmin=(req,res,next)=>req.user.isAdmin
+  ?next()
+  :res.status(403).json({error:'Admin access required'});
+ await withRouter(models,async url=>{
+  const response=await fetch(`${url}/document-history/${version._id}`,{
+   method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmText:'Delete'})
+  });
+  assert.equal(response.status,403);
+  assert.equal((await response.json()).error,'Admin access required');
+  assert.equal(findByIdCalled,false);
+  assert.equal(deleteCalled,false);
+ },{requireAdmin});
+ await withRouter(models,async url=>{
+  const response=await fetch(`${url}/document-history/${version._id}`,{
+   method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({confirmText:'Delete'})
+  });
+  assert.equal(response.status,200);
+  assert.equal((await response.json()).ok,true);
+  assert.equal(deleteCalled,true);
+ },{requireAdmin,isAdmin:true});
 });

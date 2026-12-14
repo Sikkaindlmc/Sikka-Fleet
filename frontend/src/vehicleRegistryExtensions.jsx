@@ -15,6 +15,10 @@ const certificateNumberLabels={
  nationalPermit:'Permit No.',tax:'Application No.',puc:'Certificate Number'
 };
 
+function expiringCertificateTypes(row){
+ return certificateTypes.filter(([key])=>Boolean(row?.[key]?.validTo)&&documentStatus(row[key].validTo)!==null);
+}
+
 function showToast(text,type='success'){
  window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
 }
@@ -27,10 +31,10 @@ function DateInput({value,onChange}){
   }}/>;
 }
 
-function validDateRangeInput(validFrom,validTo){
+function validDateRangeInput(validFrom,validTo,{allowSameDate=false}={}){
  if(!validFrom&&!validTo)return true;
  const from=parseDateMMDDYYYY(validFrom),to=parseDateMMDDYYYY(validTo);
- return Boolean(from&&to&&to>from);
+ return Boolean(from&&to&&(allowSameDate?to>=from:to>from));
 }
 
 function hasEnteredValue(value){
@@ -284,9 +288,13 @@ export function NotificationBell({Modal,AnimatedButton,locationKey,hasVehicleReg
 export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table}) {
   const [items,setItems]=useState([]);const [search,setSearch]=useState('');
   const [addOpen,setAddOpen]=useState(false);const [updateOpen,setUpdateOpen]=useState(false);
+  const [renewalOpen,setRenewalOpen]=useState(false);const [renewalType,setRenewalType]=useState('');
+  const [renewalForm,setRenewalForm]=useState({number:'',receiptNumber:'',validFrom:'',validTo:'',file:null});
   const [historyOpen,setHistoryOpen]=useState(false);const [deleteTarget,setDeleteTarget]=useState(null);
   const [history,setHistory]=useState([]);const [row,setRow]=useState(null);const [deleteText,setDeleteText]=useState('');
   const [historyVersionTarget,setHistoryVersionTarget]=useState(null);const [historyDeleteText,setHistoryDeleteText]=useState('');
+  const [historyEditOpen,setHistoryEditOpen]=useState(false);const [historyEditVersion,setHistoryEditVersion]=useState(null);
+  const [historyEdit,setHistoryEdit]=useState({number:'',validFrom:'',validTo:'',file:null});
   const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',taxReceiptNumber:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
    [`${key}Number`,''],[`${key}ValidFrom`,''],[`${key}ValidTo`,'']
   ])),files:{}});
@@ -347,6 +355,45 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
   const changeCertificateType=value=>{
    const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',receiptNumber:value==='tax'?cert?.receiptNumber||'':'',validFrom:dateInputValue(cert?.validFrom),validTo:dateInputValue(cert?.validTo),chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
   };
+  const openRenewal=row=>{
+   setRow(row);setRenewalType('');
+   setRenewalForm({number:'',receiptNumber:'',validFrom:'',validTo:'',file:null});
+   setRenewalOpen(true);
+  };
+  const saveRenewal=async()=>{
+   if(!renewalType){showToast('Select an Update Type.','error');return;}
+   if(!validDateRangeInput(renewalForm.validFrom,renewalForm.validTo,{allowSameDate:true})){
+    showToast('Enter valid MM/DD/YYYY dates, with Valid To on or after Valid From.','error');return;
+   }
+   if(!renewalForm.file){showToast('Please upload the new certificate.','error');return;}
+   const duplicateChecks=[
+    {field:'vehicleNumber',value:row?.vehicleNumber},
+    ...vehicleUpdateDuplicateChecks({
+     certificateType:renewalType,
+     number:renewalForm.number,
+     receiptNumber:renewalForm.receiptNumber
+    })
+   ];
+   const duplicate=findVehicleDocumentDuplicate(items,duplicateChecks,row?._id);
+   if(duplicate){showToast(duplicate,'error');return;}
+   try{
+    const data=new FormData();
+    data.append('certificateType',renewalType);
+    data.append('number',renewalForm.number);
+    data.append('validFrom',renewalForm.validFrom);
+    data.append('validTo',renewalForm.validTo);
+    data.append('historyEdit','true');
+    data.append('renewal','true');
+    if(renewalType==='tax')data.append('taxReceiptNumber',renewalForm.receiptNumber);
+    const prepared=await prepareUpload(renewalForm.file);
+    data.append('file',prepared.file,prepared.file.name);
+    data.append('originalSize',String(prepared.originalSize));
+    data.append('sizeMessage',prepared.sizeMessage||'');
+    const response=await axios.put(`/document-registry/vehicle-documents/${row._id}`,data,{headers:{'Content-Type':'multipart/form-data'}});
+    setRow(response.data);setRenewalOpen(false);notifyRegistryUpdated();
+    showToast('New certificate saved');await load();
+   }catch(error){showToast(error.response?.data?.error||error.message||'Update failed','error');}
+  };
   const saveUpdate=async()=>{
    if(!validDateRangeInput(update.validFrom,update.validTo)){showToast('Enter valid MM/DD/YYYY dates, with Valid To after Valid From.','error');return;}
    const duplicate=findVehicleDocumentDuplicate(items,vehicleUpdateDuplicateChecks(update),row?._id);
@@ -383,6 +430,50 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
     setHistory([]);
     showToast(error.response?.data?.error||error.message||'Could not load document history.','error');
    }
+  };
+  const openHistoryEdit=version=>{
+   setHistoryEditVersion(version);
+   setHistoryEdit({number:version.number||'',validFrom:dateInputValue(version.validFrom),validTo:dateInputValue(version.validTo),file:null});
+   setHistoryEditOpen(true);
+  };
+  const saveHistoryEdit=async()=>{
+   if(!validDateRangeInput(historyEdit.validFrom,historyEdit.validTo,{allowSameDate:true})){
+    showToast('Enter valid MM/DD/YYYY dates, with Valid To on or after Valid From.','error');return;
+   }
+   const duplicateChecks=[
+    {field:'vehicleNumber',value:row?.vehicleNumber},
+    ...vehicleUpdateDuplicateChecks({
+     certificateType:historyEditVersion.certificateType,
+     number:historyEdit.number,
+     receiptNumber:row?.tax?.receiptNumber
+    })
+   ];
+   const duplicate=findVehicleDocumentDuplicate(items,duplicateChecks,row?._id);
+   if(duplicate){showToast(duplicate,'error');return;}
+   const current=row?.[historyEditVersion.certificateType]||{};
+   const changed=String(current.number||'')!==String(historyEdit.number||'')
+    ||dateInputValue(current.validFrom)!==historyEdit.validFrom
+    ||dateInputValue(current.validTo)!==historyEdit.validTo;
+   if(changed&&!historyEdit.file){showToast('Please upload the document for this change.','error');return;}
+   try{
+    const data=new FormData();
+    data.append('certificateType',historyEditVersion.certificateType);
+    data.append('number',historyEdit.number);
+    data.append('validFrom',historyEdit.validFrom);
+    data.append('validTo',historyEdit.validTo);
+    data.append('historyEdit','true');
+    if(historyEdit.file){
+     const prepared=await prepareUpload(historyEdit.file);
+     data.append('file',prepared.file,prepared.file.name);
+     data.append('originalSize',String(prepared.originalSize));
+     data.append('sizeMessage',prepared.sizeMessage||'');
+    }
+    const response=await axios.put(`/document-registry/vehicle-documents/${row._id}`,data,{headers:{'Content-Type':'multipart/form-data'}});
+    showToast('Document history updated');
+    setHistoryEditOpen(false);setHistoryEditVersion(null);notifyRegistryUpdated();
+    await load();
+    await openHistory(response.data,historyEditVersion.certificateType);
+   }catch(error){showToast(error.response?.data?.error||error.message||'Update failed','error');}
   };
   const removeVersion=async(version)=>{
    if(!isAdmin)return;
@@ -441,11 +532,16 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm({...empty(),vehicleNumber:selectedVehicle?.vehicleNumber||''});setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
    <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search vehicle documents" value={search} onChange={e=>setSearch(e.target.value)} /></div><AnimatedButton variant="ghost" onClick={download} aria-label="Download Excel"><Download/> Download</AnimatedButton></div>
    <Table headers={['Vehicle / Chassis / Engine','Registration','Insurance','Fitness','State Permit','National Permit','Tax','PUC','Action']}
-    rows={filtered.map(item=>[
-     <div key="identity"><b>{item.vehicleNumber}</b><button className="icon-link" aria-label="View all document history" title="View all document history" onClick={()=>openAllHistory(item)}><ChevronDown size={14}/></button><br/>{item.chassisNumber||'-'} / {item.engineNumber||'-'}</div>,
-     cell(item,'registration'),cell(item,'insurance'),cell(item,'fitness'),cell(item,'statePermit'),cell(item,'nationalPermit'),cell(item,'tax'),cell(item,'puc'),
-      <div key="actions" className="row-actions">{canManage&&<AnimatedButton variant="blue" onClick={()=>openUpdate(item)}><Edit3 size={16}/></AnimatedButton>}{isAdmin&&<AnimatedButton variant="red" onClick={()=>{setDeleteText('');setDeleteTarget(item)}}><Trash2 size={16}/></AnimatedButton>}</div>
-    ])}/>
+    rows={filtered.map(item=>{
+     const expiring=expiringCertificateTypes(item);
+     return [
+      <div key="identity"><b>{item.vehicleNumber}</b><button className="icon-link" aria-label="View all document history" title="View all document history" onClick={()=>openAllHistory(item)}><ChevronDown size={14}/></button><br/>{item.chassisNumber||'-'} / {item.engineNumber||'-'}</div>,
+      cell(item,'registration'),cell(item,'insurance'),cell(item,'fitness'),cell(item,'statePermit'),cell(item,'nationalPermit'),cell(item,'tax'),cell(item,'puc'),
+      <div key="actions" className="row-actions">{canManage&&(expiring.length
+       ?<AnimatedButton variant="blue" onClick={()=>openRenewal(item)}>Update</AnimatedButton>
+       :<AnimatedButton variant="blue" onClick={()=>openUpdate(item)}><Edit3 size={16}/></AnimatedButton>)}{isAdmin&&<AnimatedButton variant="red" onClick={()=>{setDeleteText('');setDeleteTarget(item)}}><Trash2 size={16}/></AnimatedButton>}</div>
+     ];
+    })}/>
    <Modal open={addOpen} onClose={()=>setAddOpen(false)} title="Add Vehicle Document" size="lg">
     <div className="form-grid">
      <label className="span-2">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/></label>
@@ -480,15 +576,43 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      <label className="span-2">Upload certificate<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setUpdate({...update,file:e.target.files?.[0]||null})}/></label>
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
    </Modal>
+   <Modal open={renewalOpen} onClose={()=>setRenewalOpen(false)} title="Update Expiring Certificate" size="md">
+    <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
+    <div className="form-grid">
+     <label>Update Type<select value={renewalType} onChange={event=>{
+      setRenewalType(event.target.value);
+      setRenewalForm({number:'',receiptNumber:'',validFrom:'',validTo:'',file:null});
+     }}><option value="">Select document type</option>{expiringCertificateTypes(row).map(([key,label])=><option key={key} value={key}>{label} Certificate</option>)}</select></label>
+     {renewalType&&<>
+      <label>{certificateNumberLabels[renewalType]||'Number'}<input value={renewalForm.number} onChange={event=>setRenewalForm({...renewalForm,number:event.target.value})}/></label>
+      {renewalType==='tax'&&<label>Receipt No.<input value={renewalForm.receiptNumber} onChange={event=>setRenewalForm({...renewalForm,receiptNumber:event.target.value})}/></label>}
+      <label>Valid From<DateInput value={renewalForm.validFrom} onChange={value=>setRenewalForm({...renewalForm,validFrom:value})}/></label>
+      <label>Valid To<DateInput value={renewalForm.validTo} onChange={value=>setRenewalForm({...renewalForm,validTo:value})}/></label>
+      <label className="span-2">Upload new certificate<input type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={event=>setRenewalForm({...renewalForm,file:event.target.files?.[0]||null})}/></label>
+     </>}
+    </div>
+    <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setRenewalOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveRenewal}>Save</AnimatedButton></div>
+   </Modal>
    <Modal open={historyOpen} onClose={()=>setHistoryOpen(false)} title="Document History" size="lg">
-    <Table headers={['Document','Upload Date','Uploaded By','Number','Valid From','Valid To','View','Download',...(isAdmin?['Remove']:[])]} rows={history.map(v=>[
+     <Table headers={['Document','Upload Date','Uploaded By','Number','Valid From','Valid To','View',...(canManage?['Edit']:[]),'Download',...(isAdmin?['Remove']:[])]} rows={history.map(v=>[
      certificateTypes.find(([type])=>type===v.certificateType)?.[1]||v.certificateType,
      formatDateMMDDYYYY(v.uploadDate),v.uploadedByName||'-',v.number||'-',formatDateMMDDYYYY(v.validFrom),formatDateMMDDYYYY(v.validTo),
       <a key="view" href={`/api/document-registry/files/${v._id}`} target="_blank" rel="noreferrer">View</a>,
+       ...(canManage?[<AnimatedButton key="edit" variant="blue" aria-label="Edit document history entry" onClick={()=>openHistoryEdit(v)}><Edit3 size={16}/> Edit</AnimatedButton>]:[]),
       <a key="download" href={`/api/document-registry/files/${v._id}?download=1`}>Download</a>,
       ...(isAdmin?[<AnimatedButton key="remove" variant="red" onClick={()=>{setHistoryDeleteText('');setHistoryVersionTarget(v)}}><Trash2 size={16}/></AnimatedButton>]:[])
     ])}/>
    </Modal>
+    <Modal open={historyEditOpen} onClose={()=>setHistoryEditOpen(false)} title="Edit Document History" size="md">
+     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
+     <div className="form-grid">
+      <label>Number<input value={historyEdit.number} onChange={event=>setHistoryEdit({...historyEdit,number:event.target.value})}/></label>
+      <label>Valid From<DateInput value={historyEdit.validFrom} onChange={value=>setHistoryEdit({...historyEdit,validFrom:value})}/></label>
+      <label>Valid To<DateInput value={historyEdit.validTo} onChange={value=>setHistoryEdit({...historyEdit,validTo:value})}/></label>
+      <label className="span-2">Replace document<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={event=>setHistoryEdit({...historyEdit,file:event.target.files?.[0]||null})}/></label>
+     </div>
+     <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setHistoryEditOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveHistoryEdit}>Save</AnimatedButton></div>
+    </Modal>
    <Modal open={Boolean(deleteTarget)} onClose={()=>setDeleteTarget(null)} title="Delete Vehicle Document">
     <p>Type <b>Delete</b> manually to confirm deletion of <b>{deleteTarget?.vehicleNumber}</b>.</p>
     <input className="delete-confirm-input" value={deleteText} onChange={e=>setDeleteText(e.target.value)}/>

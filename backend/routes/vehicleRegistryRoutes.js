@@ -219,7 +219,9 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   const raw=String(req.body.certificateType||'');
   const field=certificateTypeAliases[raw]||certificateTypeAliases[raw.toLowerCase()]||raw;
   if (!CERTIFICATE_FIELDS[field]) return res.status(400).json({error:'Invalid certificate type'});
-  const dates=parseRegistryDatePair(req.body.validFrom,req.body.validTo);
+  const dates=parseRegistryDatePair(req.body.validFrom,req.body.validTo,{
+   allowSameDate:req.body.historyEdit==='true'
+  });
   if (dates.error) return res.status(400).json({error:dates.error});
   const fields={
    number:String(req.body.number||req.body[`${field}Number`]||'').trim(),
@@ -237,15 +239,16 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
    ||!sameRegistryDate(current.validTo,fields.validTo)
    ||(field==='tax'&&String(current.receiptNumber||'')!==fields.receiptNumber)
    ||registrationDetailsChanged;
-  const duplicateChecks=field==='insurance'
+  const duplicateChecks=[{field:'vehicleNumber',value:document.vehicleNumber},...(field==='insurance'
    ?[{field:'policyNumber',value:fields.number}]
    :field==='statePermit'||field==='nationalPermit'
     ?[{field:'permitNumber',value:fields.number}]
     :field==='tax'
      ?[{field:'applicationNumber',value:fields.number},{field:'receiptNumber',value:fields.receiptNumber}]
-     :[];
+     :[])];
   const duplicate=await findVehicleDocumentDuplicate(duplicateChecks,document._id);
   if (duplicate) return res.status(409).json({error:duplicate});
+  if (req.body.renewal==='true'&&!req.file) return res.status(400).json({error:'Please upload the new certificate.'});
   if (certificateChanged&&!req.file) return res.status(400).json({error:'Please upload the document for this change.'});
   const hasVehicleDetails=['fuelType','unladenWeightKgs','ladenGvWeightKgs'].some(key=>Object.prototype.hasOwnProperty.call(req.body,key));
   if (hasVehicleDetails) {
