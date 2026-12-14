@@ -319,6 +319,14 @@ const certificateSchema=new mongoose.Schema({
  latestVersion:{type:mongoose.Schema.Types.ObjectId,ref:'DocumentVersion',default:null}
 },{_id:false});
 
+const taxCertificateSchema=new mongoose.Schema({
+ number:{type:String,default:''},
+ receiptNumber:{type:String,default:''},
+ validFrom:{type:Date,default:null},
+ validTo:{type:Date,default:null},
+ latestVersion:{type:mongoose.Schema.Types.ObjectId,ref:'DocumentVersion',default:null}
+},{_id:false});
+
 const vehicleDocumentSchema=new mongoose.Schema({
  vehicleNumber:{type:String,required:true,unique:true,index:true},
  chassisNumber:{type:String,default:''},
@@ -332,7 +340,7 @@ const vehicleDocumentSchema=new mongoose.Schema({
  fitness:certificateSchema,
  statePermit:certificateSchema,
  nationalPermit:certificateSchema,
- tax:certificateSchema,
+ tax:taxCertificateSchema,
  puc:certificateSchema,
  createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},
  updatedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'}

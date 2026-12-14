@@ -3,6 +3,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const {validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR}=require('../services/vehicleRegistration');
+const {parseRegistryDate,parseRegistryDatePair,sameRegistryDate}=require('../services/vehicleRegistryDate');
 
 const CERTIFICATE_FIELDS={
  registration:'Registration',
@@ -67,20 +68,6 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   }};
  }
 
- function validDatePair(validFrom,validTo) {
-  if (!validFrom && !validTo) return true;
-  if (!validFrom || !validTo) return false;
-  return new Date(validTo)>new Date(validFrom);
- }
-
- function certificateInput(body,type) {
-  return {
-   number:String(body.number||body[`${type}Number`]||'').trim(),
-   validFrom:body.validFrom?new Date(`${body.validFrom}T00:00:00+05:30`):null,
-   validTo:body.validTo?new Date(`${body.validTo}T00:00:00+05:30`):null
-  };
- }
-
  async function createVersion(ownerType,ownerId,certificateType,fields,file,req,userName) {
   if (!file) return null;
   const stored=saveUploadedFile(file);
@@ -122,6 +109,51 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   return null;
  }
 
+ function normalizeDuplicateValue(value) {
+  return String(value??'').replace(/\s/g,'').toUpperCase();
+ }
+
+ async function findVehicleDocumentDuplicate(checks,excludeId) {
+  const populatedChecks=checks.filter(check=>normalizeDuplicateValue(check.value));
+  if (!populatedChecks.length) return null;
+  const records=await models.VehicleDocument.find({},{
+   vehicleNumber:1,insurance:1,statePermit:1,nationalPermit:1,tax:1
+  }).lean();
+  const valuesByField={
+   vehicleNumber:record=>[record.vehicleNumber],
+   policyNumber:record=>[record.insurance?.number],
+   permitNumber:record=>[record.statePermit?.number,record.nationalPermit?.number],
+   receiptNumber:record=>[record.tax?.receiptNumber],
+   applicationNumber:record=>[record.tax?.number]
+  };
+  const labels={
+   vehicleNumber:'Vehicle Number',policyNumber:'Policy Number',permitNumber:'Permit Number',
+   receiptNumber:'Receipt Number',applicationNumber:'Application Number'
+  };
+  for (const check of populatedChecks) {
+   const normalized=normalizeDuplicateValue(check.value);
+   const duplicate=records.find(record=>
+    !(excludeId!=null&&String(record._id)===String(excludeId))
+    &&(valuesByField[check.field]?.(record)||[]).some(value=>normalizeDuplicateValue(value)===normalized)
+   );
+   if (duplicate) return `Duplicate entry: this ${labels[check.field]} already exists for vehicle ${duplicate.vehicleNumber}.`;
+  }
+  return null;
+ }
+
+ async function findDriverDuplicate(value,excludeId) {
+  const normalized=normalizeDuplicateValue(value);
+  if (!normalized) return null;
+  const drivers=await models.DriverRegister.find({},{
+   fullName:1,drivingLicenceNumber:1
+  }).lean();
+  const duplicate=drivers.find(driver=>
+   !(excludeId!=null&&String(driver._id)===String(excludeId))
+   &&normalizeDuplicateValue(driver.drivingLicenceNumber)===normalized
+  );
+  return duplicate?`Duplicate entry: this DL Number already exists for driver ${duplicate.fullName||duplicate.drivingLicenceNumber}.`:null;
+ }
+
  router.get('/vehicle-documents',auth,viewVehicle,async(req,res)=>{
   const items=await models.VehicleDocument.find({}).sort({vehicleNumber:1}).lean();
   res.json({items});
@@ -131,23 +163,38 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   const check=validateVehicleRegistration(req.body.vehicleNumber);
   if (!check.valid) return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
   const vehicleNumber=check.normalized;
-  if (await models.VehicleDocument.exists({vehicleNumber})) return res.status(409).json({error:'Vehicle document record already exists'});
+  const duplicate=await findVehicleDocumentDuplicate([
+   {field:'vehicleNumber',value:vehicleNumber},
+   {field:'policyNumber',value:req.body.insuranceNumber},
+   {field:'permitNumber',value:req.body.statePermitNumber},
+   {field:'permitNumber',value:req.body.nationalPermitNumber},
+   {field:'receiptNumber',value:req.body.taxReceiptNumber},
+   {field:'applicationNumber',value:req.body.taxNumber}
+  ]);
+  if (duplicate) return res.status(409).json({error:duplicate});
   const vehicleDetails=vehicleWeightDetails(req.body);
   if (vehicleDetails.error) return res.status(400).json({error:vehicleDetails.error});
   const payload={vehicleNumber,chassisNumber:String(req.body.chassisNumber||'').trim(),engineNumber:String(req.body.engineNumber||'').trim(),
    ...vehicleDetails.values,createdBy:req.user.sub,updatedBy:req.user.sub};
+  const uploadedFiles=req.files||[];
   for (const [field,label] of Object.entries(CERTIFICATE_FIELDS)) {
+   const dates=parseRegistryDatePair(req.body[`${field}ValidFrom`],req.body[`${field}ValidTo`]);
+   if (dates.error) return res.status(400).json({error:dates.error});
    const fields={
     number:String(req.body[`${field}Number`]||'').trim(),
-    validFrom:req.body[`${field}ValidFrom`]?new Date(`${req.body[`${field}ValidFrom`]}T00:00:00+05:30`):null,
-    validTo:req.body[`${field}ValidTo`]?new Date(`${req.body[`${field}ValidTo`]}T00:00:00+05:30`):null
+    ...dates.values
    };
-   if (!validDatePair(fields.validFrom,fields.validTo)) return res.status(400).json({error:'Valid To must be after Valid From.'});
+   if (field==='tax') fields.receiptNumber=String(req.body.taxReceiptNumber||'').trim();
+   const file=uploadedFiles.find(item=>item.fieldname===`${field}File`);
+   const sectionHasValues=[fields.number,fields.validFrom,fields.validTo,fields.receiptNumber].some(value=>
+    value!=null&&String(value).trim()!==''
+   );
+   if (sectionHasValues&&!file) return res.status(400).json({error:`Please upload the ${label} document for this section.`});
    payload[field]=fields;
   }
   const document=await models.VehicleDocument.create(payload);
   for (const [field] of Object.entries(CERTIFICATE_FIELDS)) {
-   const file=(req.files||[]).find(item=>item.fieldname===`${field}File`);
+   const file=uploadedFiles.find(item=>item.fieldname===`${field}File`);
    if (!file) continue;
    const fields={
     number:payload[field].number,validFrom:payload[field].validFrom,validTo:payload[field].validTo,
@@ -172,8 +219,34 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   const raw=String(req.body.certificateType||'');
   const field=certificateTypeAliases[raw]||certificateTypeAliases[raw.toLowerCase()]||raw;
   if (!CERTIFICATE_FIELDS[field]) return res.status(400).json({error:'Invalid certificate type'});
-  const fields=certificateInput(req.body,field);
-  if (!validDatePair(fields.validFrom,fields.validTo)) return res.status(400).json({error:'Valid To must be after Valid From.'});
+  const dates=parseRegistryDatePair(req.body.validFrom,req.body.validTo);
+  if (dates.error) return res.status(400).json({error:dates.error});
+  const fields={
+   number:String(req.body.number||req.body[`${field}Number`]||'').trim(),
+   ...dates.values
+  };
+  if (field==='tax') fields.receiptNumber=Object.prototype.hasOwnProperty.call(req.body,'taxReceiptNumber')
+   ?String(req.body.taxReceiptNumber||'').trim()
+   :String(document.tax?.receiptNumber||'');
+  const current=document[field]||{};
+  const registrationDetailsChanged=field==='registration'
+   &&(String(req.body.chassisNumber||document.chassisNumber||'').trim()!==String(document.chassisNumber||'')
+    ||String(req.body.engineNumber||document.engineNumber||'').trim()!==String(document.engineNumber||''));
+  const certificateChanged=String(current.number||'')!==fields.number
+   ||!sameRegistryDate(current.validFrom,fields.validFrom)
+   ||!sameRegistryDate(current.validTo,fields.validTo)
+   ||(field==='tax'&&String(current.receiptNumber||'')!==fields.receiptNumber)
+   ||registrationDetailsChanged;
+  const duplicateChecks=field==='insurance'
+   ?[{field:'policyNumber',value:fields.number}]
+   :field==='statePermit'||field==='nationalPermit'
+    ?[{field:'permitNumber',value:fields.number}]
+    :field==='tax'
+     ?[{field:'applicationNumber',value:fields.number},{field:'receiptNumber',value:fields.receiptNumber}]
+     :[];
+  const duplicate=await findVehicleDocumentDuplicate(duplicateChecks,document._id);
+  if (duplicate) return res.status(409).json({error:duplicate});
+  if (certificateChanged&&!req.file) return res.status(400).json({error:'Please upload the document for this change.'});
   const hasVehicleDetails=['fuelType','unladenWeightKgs','ladenGvWeightKgs'].some(key=>Object.prototype.hasOwnProperty.call(req.body,key));
   if (hasVehicleDetails) {
    const vehicleDetails=vehicleWeightDetails(req.body);
@@ -227,18 +300,23 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
  });
 
  router.post('/drivers',auth,editVehicle,upload.single('file'),async(req,res)=>{
-  const transportValidFrom=req.body.transportValidFrom?new Date(`${req.body.transportValidFrom}T00:00:00+05:30`):null;
-  const transportValidTo=req.body.transportValidTo?new Date(`${req.body.transportValidTo}T00:00:00+05:30`):null;
-  const nonTransportValidFrom=req.body.nonTransportValidFrom?new Date(`${req.body.nonTransportValidFrom}T00:00:00+05:30`):null;
-  const nonTransportValidTo=req.body.nonTransportValidTo?new Date(`${req.body.nonTransportValidTo}T00:00:00+05:30`):null;
-  if (!validDatePair(transportValidFrom,transportValidTo)||!validDatePair(nonTransportValidFrom,nonTransportValidTo)) {
-   return res.status(400).json({error:'Valid To must be after Valid From.'});
-  }
+  const transportDates=parseRegistryDatePair(req.body.transportValidFrom,req.body.transportValidTo);
+  if (transportDates.error) return res.status(400).json({error:transportDates.error});
+  const nonTransportDates=parseRegistryDatePair(req.body.nonTransportValidFrom,req.body.nonTransportValidTo);
+  if (nonTransportDates.error) return res.status(400).json({error:nonTransportDates.error});
+  const dob=parseRegistryDate(req.body.dob);
+  if (!dob.valid||!dob.date) return res.status(400).json({error:'DOB must be a valid MM/DD/YYYY calendar date.'});
+  const duplicate=await findDriverDuplicate(req.body.drivingLicenceNumber);
+  if (duplicate) return res.status(409).json({error:duplicate});
+  const driverSectionHasValues=['fullName','dob','drivingLicenceNumber','transportValidFrom','transportValidTo','nonTransportValidFrom','nonTransportValidTo','licensingAuthority'].some(key=>
+   req.body[key]!=null&&String(req.body[key]).trim()!==''
+  );
+  if (driverSectionHasValues&&!req.file) return res.status(400).json({error:'Please upload the driver document for this section.'});
   const driver=await models.DriverRegister.create({
-   fullName:String(req.body.fullName||'').trim(),dob:req.body.dob?new Date(`${req.body.dob}T00:00:00+05:30`):null,
+   fullName:String(req.body.fullName||'').trim(),dob:dob.date,
    drivingLicenceNumber:String(req.body.drivingLicenceNumber||'').trim(),
-   transport:{number:String(req.body.transportNumber||req.body.drivingLicenceNumber||'').trim(),validFrom:transportValidFrom,validTo:transportValidTo},
-   nonTransport:{number:String(req.body.nonTransportNumber||req.body.drivingLicenceNumber||'').trim(),validFrom:nonTransportValidFrom,validTo:nonTransportValidTo},
+   transport:{number:String(req.body.transportNumber||req.body.drivingLicenceNumber||'').trim(),...transportDates.values},
+   nonTransport:{number:String(req.body.nonTransportNumber||req.body.drivingLicenceNumber||'').trim(),...nonTransportDates.values},
    licensingAuthority:String(req.body.licensingAuthority||'').trim(),
    createdBy:req.user.sub,updatedBy:req.user.sub
   });
@@ -258,16 +336,27 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   if (!driver) return res.status(404).json({error:'Driver not found'});
   const licenceType=String(req.body.licenceType||'Transport');
   const field=licenceType==='Transport'?'transport':'nonTransport';
+  const dates=parseRegistryDatePair(req.body.validFrom,req.body.validTo);
+  if (dates.error) return res.status(400).json({error:dates.error});
+  const dob=Object.prototype.hasOwnProperty.call(req.body,'dob')?parseRegistryDate(req.body.dob):null;
+  if (dob&&(!dob.valid||!dob.date)) return res.status(400).json({error:'DOB must be a valid MM/DD/YYYY calendar date.'});
   const fields={
    number:String(req.body.drivingLicenceNumber||driver.drivingLicenceNumber||'').trim(),
-   validFrom:req.body.validFrom?new Date(`${req.body.validFrom}T00:00:00+05:30`):null,
-   validTo:req.body.validTo?new Date(`${req.body.validTo}T00:00:00+05:30`):null
+   ...dates.values
   };
-  if (!validDatePair(fields.validFrom,fields.validTo)) return res.status(400).json({error:'Valid To must be after Valid From.'});
+  const changed=String(driver.fullName||'')!==(req.body.fullName===undefined?String(driver.fullName||''):String(req.body.fullName).trim())
+   ||(req.body.drivingLicenceNumber!==undefined&&String(req.body.drivingLicenceNumber).trim()!==String(driver.drivingLicenceNumber||''))
+   ||(dob&&!sameRegistryDate(driver.dob,dob.date))
+   ||fields.number!==String(driver.drivingLicenceNumber||'')
+   ||!sameRegistryDate(driver[field]?.validFrom,fields.validFrom)
+   ||!sameRegistryDate(driver[field]?.validTo,fields.validTo);
+  const duplicate=await findDriverDuplicate(fields.number,driver._id);
+  if (duplicate) return res.status(409).json({error:duplicate});
+  if (changed&&!req.file) return res.status(400).json({error:'Please upload the document for this change.'});
   const oldValidTo=driver[field]?.validTo;
   if (req.body.fullName!==undefined)driver.fullName=String(req.body.fullName).trim();
   if (req.body.drivingLicenceNumber!==undefined)driver.drivingLicenceNumber=String(req.body.drivingLicenceNumber).trim();
-  if (req.body.dob!==undefined)driver.dob=new Date(`${req.body.dob}T00:00:00+05:30`);
+  if (dob)driver.dob=dob.date;
   driver[field]={...fields,latestVersion:driver[field]?.latestVersion};
   driver.updatedBy=req.user.sub;
   await driver.save();
@@ -306,8 +395,10 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
 
  router.get('/document-history',auth,viewVehicle,async(req,res)=>{
   const ownerType=req.query.ownerType,ownerId=req.query.ownerId,certificateType=req.query.certificateType;
-  if (!['vehicle','driver'].includes(ownerType)||!ownerId||!certificateType) return res.status(400).json({error:'Invalid history request'});
-  const items=await models.DocumentVersion.find({ownerType,ownerId,certificateType}).sort({uploadDate:-1}).lean();
+  if (!['vehicle','driver'].includes(ownerType)||!ownerId) return res.status(400).json({error:'Invalid history request'});
+  const query={ownerType,ownerId};
+  if (certificateType)query.certificateType=certificateType;
+  const items=await models.DocumentVersion.find(query).sort({uploadDate:-1}).lean();
   res.json({items});
  });
 
@@ -315,7 +406,8 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   const version=await models.DocumentVersion.findById(req.params.id).lean();
   if (!version) return res.status(404).json({error:'Document file not found'});
   res.set('Content-Type',version.mimeType||'application/octet-stream');
-  res.set('Content-Disposition',`inline; filename="${String(version.fileName||'document').replace(/["\\\r\n]/g,'_')}"`);
+  const disposition=req.query.download==='1'?'attachment':'inline';
+  res.set('Content-Disposition',`${disposition}; filename="${String(version.fileName||'document').replace(/["\\\r\n]/g,'_')}"`);
   res.set('X-Content-Type-Options','nosniff');
   if (version.storage==='data'&&version.dataUrl) {
    const encoded=version.dataUrl.slice(version.dataUrl.indexOf(',')+1);

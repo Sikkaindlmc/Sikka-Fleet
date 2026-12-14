@@ -2,9 +2,9 @@ import React,{useEffect,useRef,useState} from 'react';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
 import {PDFDocument} from 'pdf-lib';
-import {Bell,Download,Eye,Plus,Search,Trash2,Edit3} from 'lucide-react';
+import {Bell,ChevronDown,Download,Eye,Plus,Search,Trash2,Edit3} from 'lucide-react';
 import {normalizeVehicleRegistrationInput,validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR} from './vehicleRegistration.js';
-import {documentStatus,documentStatusForRemaining,formatDateDDMMMYYYY,indiaTodayIso} from './documentStatus.js';
+import {constrainDateInput,dateInputValue,documentStatus,documentStatusForRemaining,formatDateDDMMMYYYY,formatDateMMDDYYYY,indiaTodayIso,isValidDateInput,parseDateMMDDYYYY} from './documentStatus.js';
 
 const certificateTypes=[
  ['registration','Registration'],['insurance','Insurance'],['fitness','Fitness'],
@@ -17,6 +17,118 @@ const certificateNumberLabels={
 
 function showToast(text,type='success'){
  window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
+}
+
+function DateInput({value,onChange}){
+ return <input type="text" inputMode="numeric" placeholder="MM/DD/YYYY" value={value}
+  onChange={event=>{
+   const next=constrainDateInput(event.target.value);
+   if(next!==null)onChange(next);
+  }}/>;
+}
+
+function validDateRangeInput(validFrom,validTo){
+ if(!validFrom&&!validTo)return true;
+ const from=parseDateMMDDYYYY(validFrom),to=parseDateMMDDYYYY(validTo);
+ return Boolean(from&&to&&to>from);
+}
+
+function hasEnteredValue(value){
+ return value!=null&&String(value).trim()!=='';
+}
+
+function vehicleNumberKey(value){
+ return String(value??'').toUpperCase().replace(/[\s-]/g,'');
+}
+
+function duplicateValueKey(value){
+ return String(value??'').replace(/\s/g,'').toUpperCase();
+}
+
+const vehicleDuplicateFieldData={
+ vehicleNumber:{label:'Vehicle Number',values:item=>[item.vehicleNumber]},
+ policyNumber:{label:'Policy Number',values:item=>[item.insurance?.number]},
+ permitNumber:{label:'Permit Number',values:item=>[item.statePermit?.number,item.nationalPermit?.number]},
+ receiptNumber:{label:'Receipt Number',values:item=>[item.tax?.receiptNumber]},
+ applicationNumber:{label:'Application Number',values:item=>[item.tax?.number]}
+};
+
+function findVehicleDocumentDuplicate(items,checks,excludeId){
+ for(const check of checks){
+  const normalized=duplicateValueKey(check.value);
+  if(!normalized)continue;
+  const field=vehicleDuplicateFieldData[check.field];
+  const duplicate=items.find(item=>
+   !(excludeId!=null&&String(item._id)===String(excludeId))
+   &&field.values(item).some(value=>duplicateValueKey(value)===normalized)
+  );
+  if(duplicate)return `Duplicate entry: this ${field.label} already exists for vehicle ${duplicate.vehicleNumber}.`;
+ }
+ return null;
+}
+
+function vehicleAddDuplicateChecks(form){
+ return [
+  {field:'vehicleNumber',value:form.vehicleNumber},
+  {field:'policyNumber',value:form.insuranceNumber},
+  {field:'permitNumber',value:form.statePermitNumber},
+  {field:'permitNumber',value:form.nationalPermitNumber},
+  {field:'receiptNumber',value:form.taxReceiptNumber},
+  {field:'applicationNumber',value:form.taxNumber}
+ ];
+}
+
+function vehicleUpdateDuplicateChecks(update){
+ if(update.certificateType==='insurance')return [{field:'policyNumber',value:update.number}];
+ if(update.certificateType==='statePermit'||update.certificateType==='nationalPermit')
+  return [{field:'permitNumber',value:update.number}];
+ if(update.certificateType==='tax')return [
+  {field:'applicationNumber',value:update.number},
+  {field:'receiptNumber',value:update.receiptNumber}
+ ];
+ return [];
+}
+
+function vehicleCertificateDuplicateField(key){
+ if(key==='insurance')return 'policyNumber';
+ if(key==='statePermit'||key==='nationalPermit')return 'permitNumber';
+ if(key==='tax')return 'applicationNumber';
+ return null;
+}
+
+function findDriverDuplicate(items,value,excludeId){
+ const normalized=duplicateValueKey(value);
+ if(!normalized)return null;
+ const duplicate=items.find(item=>
+  !(excludeId!=null&&String(item._id)===String(excludeId))
+  &&duplicateValueKey(item.drivingLicenceNumber)===normalized
+ );
+ return duplicate?`Duplicate entry: this DL Number already exists for driver ${duplicate.fullName||duplicate.drivingLicenceNumber}.`:null;
+}
+
+function certificateSectionHasValues(values,key){
+ return [values[`${key}Number`],values[`${key}ValidFrom`],values[`${key}ValidTo`],
+  ...(key==='tax'?[values.taxReceiptNumber]:[])].some(hasEnteredValue);
+}
+
+function vehicleCertificateChanged(row,update){
+ const current=row?.[update.certificateType]||{};
+ return String(current.number||'')!==String(update.number||'')
+  ||dateInputValue(current.validFrom)!==update.validFrom
+  ||dateInputValue(current.validTo)!==update.validTo
+  ||(update.certificateType==='tax'&&String(current.receiptNumber||'')!==String(update.receiptNumber||''))
+  ||(update.certificateType==='registration'
+   &&(String(row?.chassisNumber||'')!==String(update.chassisNumber||'')
+    ||String(row?.engineNumber||'')!==String(update.engineNumber||'')));
+}
+
+function driverDocumentChanged(row,update){
+ const current=row?.[update.licenceType==='Transport'?'transport':'nonTransport']||{};
+ return String(row?.fullName||'')!==String(update.fullName||'')
+  ||dateInputValue(row?.dob)!==update.dob
+  ||String(row?.drivingLicenceNumber||'')!==String(update.drivingLicenceNumber||'')
+  ||dateInputValue(current.validFrom)!==update.validFrom
+  ||dateInputValue(current.validTo)!==update.validTo;
 }
 
 const pendingRegistryLoads=new Map();
@@ -48,8 +160,10 @@ function excelDateCell(value){
   timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'
  }).formatToParts(date);
  const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,Number(part.value)]));
- const serial=Date.UTC(values.year,values.month-1,values.day)/86400000+25569;
- return {t:'n',v:serial,z:'dd-mmm-yyyy'};
+ const excelDate=new Date(Date.UTC(2000,0,1));
+ excelDate.setUTCFullYear(values.year,values.month-1,values.day);
+ const serial=excelDate.getTime()/86400000+25569;
+ return {t:'n',v:serial,z:'mm/dd/yyyy'};
 }
 
 function createRegistryExportSheet(headers,rows,dateColumns){
@@ -65,7 +179,7 @@ function createRegistryExportSheet(headers,rows,dateColumns){
  });
  ws['!cols']=headers.map((header,column)=>{
   const maxLength=rows.reduce((max,row)=>{
-   const value=dateColumns.has(column)?formatDateDDMMMYYYY(row[column]):String(row[column]??'');
+   const value=dateColumns.has(column)?formatDateMMDDYYYY(row[column]):String(row[column]??'');
    return Math.max(max,value.length);
   },header.length);
   return {wch:maxLength+2};
@@ -115,7 +229,7 @@ async function prepareUpload(file){
 function statusCell(validTo){
  const status=documentStatus(validTo);
  if (!status) return <span>-</span>;
- return <span className={`valid-status ${status.className}`}>{formatDateDDMMMYYYY(validTo)}</span>;
+ return <span className={`valid-status ${status.className}`}>{formatDateMMDDYYYY(validTo)}</span>;
 }
 
 export function NotificationBell({Modal,AnimatedButton,locationKey,hasVehicleRegistryView}){
@@ -167,13 +281,13 @@ export function NotificationBell({Modal,AnimatedButton,locationKey,hasVehicleReg
  </>;
 }
 
-export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
+export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table}) {
   const [items,setItems]=useState([]);const [search,setSearch]=useState('');
   const [addOpen,setAddOpen]=useState(false);const [updateOpen,setUpdateOpen]=useState(false);
   const [historyOpen,setHistoryOpen]=useState(false);const [deleteTarget,setDeleteTarget]=useState(null);
   const [history,setHistory]=useState([]);const [row,setRow]=useState(null);const [deleteText,setDeleteText]=useState('');
   const [historyVersionTarget,setHistoryVersionTarget]=useState(null);const [historyDeleteText,setHistoryDeleteText]=useState('');
-  const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
+  const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',taxReceiptNumber:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
    [`${key}Number`,''],[`${key}ValidFrom`,''],[`${key}ValidTo`,'']
   ])),files:{}});
   const [form,setForm]=useState(empty());
@@ -196,9 +310,19 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
   const validPositiveWeights=values=>['unladenWeightKgs','ladenGvWeightKgs'].every(key=>
    values[key]===''||(Number.isFinite(Number(values[key]))&&Number(values[key])>0)
   );
+  const warnDuplicate=(field,value,excludeId)=>{
+   if(!field)return;
+   const error=findVehicleDocumentDuplicate(items,[{field,value}],excludeId);
+   if(error)showToast(error,'error');
+  };
   const saveAdd=async()=>{
    const check=validateVehicleRegistration(form.vehicleNumber);
    if(!check.valid){showToast(VEHICLE_REGISTRATION_ERROR,'error');return;}
+   if(!certificateTypes.every(([key])=>validDateRangeInput(form[`${key}ValidFrom`],form[`${key}ValidTo`]))){showToast('Enter valid MM/DD/YYYY dates, with Valid To after Valid From.','error');return;}
+   const duplicate=findVehicleDocumentDuplicate(items,vehicleAddDuplicateChecks(form));
+   if(duplicate){showToast(duplicate,'error');return;}
+   const missingUpload=certificateTypes.find(([key])=>certificateSectionHasValues(form,key)&&!form.files[key]);
+   if(missingUpload){showToast(`Please upload the ${missingUpload[1]} document for this section.`,'error');return;}
    if(!validPositiveWeights(form)){showToast('Weights must be positive numbers.','error');return;}
    try{
     const data=new FormData();data.append('vehicleNumber',check.normalized);data.append('chassisNumber',form.chassisNumber);data.append('engineNumber',form.engineNumber);
@@ -207,6 +331,7 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
      data.append(`${key}Number`,form[`${key}Number`]||'');
      data.append(`${key}ValidFrom`,form[`${key}ValidFrom`]||'');
      data.append(`${key}ValidTo`,form[`${key}ValidTo`]||'');
+     if(key==='tax')data.append('taxReceiptNumber',form.taxReceiptNumber||'');
      if(form.files[key]){
       const prepared=await prepareUpload(form.files[key]);data.append(`${key}File`,prepared.file,prepared.file.name);
       data.append(`${key}OriginalSize`,String(prepared.originalSize));data.append(`${key}SizeMessage`,prepared.sizeMessage||'');
@@ -217,18 +342,23 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    }catch(e){showToast(e.response?.data?.error||e.message||'Save failed','error');}
   };
   const openUpdate=row=>{
-   setRow(row);setUpdate({certificateType:'registration',number:row.registration?.number||'',validFrom:row.registration?.validFrom?.slice(0,10)||'',validTo:row.registration?.validTo?.slice(0,10)||'',chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
+   setRow(row);setUpdate({certificateType:'registration',number:row.registration?.number||'',receiptNumber:'',validFrom:dateInputValue(row.registration?.validFrom),validTo:dateInputValue(row.registration?.validTo),chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
   };
   const changeCertificateType=value=>{
-   const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',validFrom:cert?.validFrom?.slice(0,10)||'',validTo:cert?.validTo?.slice(0,10)||'',chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
+   const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',receiptNumber:value==='tax'?cert?.receiptNumber||'':'',validFrom:dateInputValue(cert?.validFrom),validTo:dateInputValue(cert?.validTo),chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
   };
   const saveUpdate=async()=>{
+   if(!validDateRangeInput(update.validFrom,update.validTo)){showToast('Enter valid MM/DD/YYYY dates, with Valid To after Valid From.','error');return;}
+   const duplicate=findVehicleDocumentDuplicate(items,vehicleUpdateDuplicateChecks(update),row?._id);
+   if(duplicate){showToast(duplicate,'error');return;}
+   if(vehicleCertificateChanged(row,update)&&!update.file){showToast('Please upload the document for this change.','error');return;}
    if(!validPositiveWeights(update)){showToast('Weights must be positive numbers.','error');return;}
    try{
     const data=new FormData();data.append('certificateType',update.certificateType);
     data.append('number',certificateNumberLabels[update.certificateType]===null
      ?row?.[update.certificateType]?.number||''
      :update.number);data.append('validFrom',update.validFrom);data.append('validTo',update.validTo);
+    if(update.certificateType==='tax')data.append('taxReceiptNumber',update.receiptNumber||'');
     data.append('chassisNumber',update.chassisNumber);data.append('engineNumber',update.engineNumber);
     data.append('fuelType',update.fuelType);data.append('unladenWeightKgs',update.unladenWeightKgs);data.append('ladenGvWeightKgs',update.ladenGvWeightKgs);
     if(update.file){
@@ -243,6 +373,17 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    setRow(row);setHistory([]);setHistoryOpen(true);
    try{const r=await axios.get('/document-registry/document-history',{params:{ownerType:'vehicle',ownerId:row._id,certificateType:type}});setHistory(r.data.items||[]);}catch{setHistory([]);}
   };
+  const openAllHistory=async row=>{
+   setRow(row);setHistory([]);setHistoryOpen(true);
+   try{
+    const r=await axios.get('/document-registry/document-history',{params:{ownerType:'vehicle',ownerId:row._id}});
+    if(!Array.isArray(r.data?.items))throw new Error('Unexpected vehicle document history response');
+    setHistory(r.data.items);
+   }catch(error){
+    setHistory([]);
+    showToast(error.response?.data?.error||error.message||'Could not load document history.','error');
+   }
+  };
   const removeVersion=async(version)=>{
    if(!isAdmin)return;
    try{
@@ -255,13 +396,18 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    try{await axios.delete(`/document-registry/vehicle-documents/${deleteTarget._id}`,{data:{confirmText:deleteText}});showToast('Vehicle document deleted');setDeleteTarget(null);setDeleteText('');notifyRegistryUpdated();load();}catch(e){showToast(e.response?.data?.error||'Delete failed','error');}
   };
   const normalizedSearch=search.trim().toLowerCase();
-  const filtered=items.filter(item=>JSON.stringify({
-   vehicle:item.vehicleNumber,chassis:item.chassisNumber,engine:item.engineNumber,
-   registration:item.registration,insurance:item.insurance,fitness:item.fitness,statePermit:item.statePermit,
-   nationalPermit:item.nationalPermit,tax:item.tax,puc:item.puc
-  }).toLower().includes(normalizedSearch));
+  const selectedVehicleKey=vehicleNumberKey(selectedVehicle?.vehicleNumber);
+  const filtered=items.filter(item=>{
+   const matchesSelectedVehicle=!selectedVehicleKey||vehicleNumberKey(item.vehicleNumber)===selectedVehicleKey;
+   const searchable=String(JSON.stringify({
+    vehicle:item.vehicleNumber,chassis:item.chassisNumber,engine:item.engineNumber,
+    registration:item.registration,insurance:item.insurance,fitness:item.fitness,statePermit:item.statePermit,
+    nationalPermit:item.nationalPermit,tax:item.tax,puc:item.puc
+   })??'').toLowerCase();
+   return matchesSelectedVehicle&&searchable.includes(normalizedSearch);
+  });
   const cell=(item,key)=>{
-   const cert=item[key];return <div key={key} className="certificate-cell"><div>{cert?.number||'-'} {cert&&<button className="icon-link" onClick={()=>openHistory(item,key)} title="View certificate history"><Eye size={14}/></button>}</div>{statusCell(cert?.validTo)}</div>;
+   const cert=item[key];return <div key={key} className="certificate-cell"><div>{cert?.number||'-'} {cert&&<button className="icon-link" onClick={()=>openHistory(item,key)} title="View certificate history"><Eye size={14}/></button>}</div>{key==='tax'&&cert&&<div>Receipt No.: {cert.receiptNumber||'-'}</div>}{statusCell(cert?.validTo)}</div>;
   };
   const download=()=>{
    const headers=[
@@ -271,7 +417,7 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
     'Fitness Valid From','Fitness Valid To',
     'Permit No.','State Permit Valid From','State Permit Valid To',
     'Permit No.','National Permit Valid From','National Permit Valid To',
-    'Application No.','Tax Valid From','Tax Valid To',
+    'Application No.','Receipt No.','Tax Valid From','Tax Valid To',
     'PUC Certificate Number','PUC Valid From','PUC Valid To',
     'Fuel Type','Unladen Weight (Kgs)','Laden/GV Weight (Kgs)','Net Passing Weight (MT)'
    ];
@@ -282,27 +428,27 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
     item.fitness?.validFrom||'',item.fitness?.validTo||'',
     item.statePermit?.number||'',item.statePermit?.validFrom||'',item.statePermit?.validTo||'',
     item.nationalPermit?.number||'',item.nationalPermit?.validFrom||'',item.nationalPermit?.validTo||'',
-    item.tax?.number||'',item.tax?.validFrom||'',item.tax?.validTo||'',
+    item.tax?.number||'',item.tax?.receiptNumber||'',item.tax?.validFrom||'',item.tax?.validTo||'',
     item.puc?.number||'',item.puc?.validFrom||'',item.puc?.validTo||'',
     item.fuelType||'',item.unladenWeightKgs??'',item.ladenGvWeightKgs??'',
     item.unladenWeightKgs==null||item.ladenGvWeightKgs==null?'':((item.ladenGvWeightKgs-item.unladenWeightKgs)/1000).toFixed(3)
    ]);
-   const dateColumns=new Set([3,4,6,7,8,9,11,12,14,15,17,18,20,21]);
+   const dateColumns=new Set([3,4,6,7,8,9,11,12,14,15,18,19,21,22]);
    const wb=XLSX.utils.book_new();const ws=createRegistryExportSheet(headers,data,dateColumns);XLSX.utils.book_append_sheet(wb,ws,'Vehicle Doc');
    XLSX.writeFile(wb,`Vehicle_Doc_History_${formatDateDDMMMYYYY(indiaTodayIso())}.xls`,{bookType:'biff8'});
   };
   return <>
-   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>setAddOpen(true)}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
+   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm({...empty(),vehicleNumber:selectedVehicle?.vehicleNumber||''});setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
    <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search vehicle documents" value={search} onChange={e=>setSearch(e.target.value)} /></div><AnimatedButton variant="ghost" onClick={download} aria-label="Download Excel"><Download/> Download</AnimatedButton></div>
    <Table headers={['Vehicle / Chassis / Engine','Registration','Insurance','Fitness','State Permit','National Permit','Tax','PUC','Action']}
     rows={filtered.map(item=>[
-     <div key="identity"><b>{item.vehicleNumber}</b><br/>{item.chassisNumber||'-'} / {item.engineNumber||'-'}</div>,
+     <div key="identity"><b>{item.vehicleNumber}</b><button className="icon-link" aria-label="View all document history" title="View all document history" onClick={()=>openAllHistory(item)}><ChevronDown size={14}/></button><br/>{item.chassisNumber||'-'} / {item.engineNumber||'-'}</div>,
      cell(item,'registration'),cell(item,'insurance'),cell(item,'fitness'),cell(item,'statePermit'),cell(item,'nationalPermit'),cell(item,'tax'),cell(item,'puc'),
       <div key="actions" className="row-actions">{canManage&&<AnimatedButton variant="blue" onClick={()=>openUpdate(item)}><Edit3 size={16}/></AnimatedButton>}{isAdmin&&<AnimatedButton variant="red" onClick={()=>{setDeleteText('');setDeleteTarget(item)}}><Trash2 size={16}/></AnimatedButton>}</div>
     ])}/>
    <Modal open={addOpen} onClose={()=>setAddOpen(false)} title="Add Vehicle Document" size="lg">
     <div className="form-grid">
-     <label className="span-2">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})}/></label>
+     <label className="span-2">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/></label>
      <label>Chassis Number<input value={form.chassisNumber} onChange={e=>setForm({...form,chassisNumber:e.target.value})}/></label>
      <label>Engine Number<input value={form.engineNumber} onChange={e=>setForm({...form,engineNumber:e.target.value})}/></label>
      <label>Fuel Type<select value={form.fuelType} onChange={e=>setForm({...form,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
@@ -311,9 +457,10 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
      <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(form.unladenWeightKgs,form.ladenGvWeightKgs)}/></label>
     </div>
     {certificateTypes.map(([key,label])=><div className="certificate-section" key={key}><h3>{label} Certificate</h3><div className="form-grid">
-     {certificateNumberLabels[key]&&<label>{certificateNumberLabels[key]}<input value={form[`${key}Number`]} onChange={e=>setForm({...form,[`${key}Number`]:e.target.value})}/></label>}
-     <label>Valid From<input type="date" value={form[`${key}ValidFrom`]} onChange={e=>setForm({...form,[`${key}ValidFrom`]:e.target.value})}/></label>
-     <label>Valid To<input type="date" value={form[`${key}ValidTo`]} onChange={e=>setForm({...form,[`${key}ValidTo`]:e.target.value})}/></label>
+     {certificateNumberLabels[key]&&<label>{certificateNumberLabels[key]}<input value={form[`${key}Number`]} onChange={e=>setForm({...form,[`${key}Number`]:e.target.value})} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(key),form[`${key}Number`])}/></label>}
+     {key==='tax'&&<label>Receipt No.<input value={form.taxReceiptNumber} onChange={e=>setForm({...form,taxReceiptNumber:e.target.value})} onBlur={()=>warnDuplicate('receiptNumber',form.taxReceiptNumber)}/></label>}
+     <label>Valid From<DateInput value={form[`${key}ValidFrom`]} onChange={value=>setForm({...form,[`${key}ValidFrom`]:value})}/></label>
+     <label>Valid To<DateInput value={form[`${key}ValidTo`]} onChange={value=>setForm({...form,[`${key}ValidTo`]:value})}/></label>
      <label>Upload<input type="file" accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png" onChange={e=>setForm({...form,files:{...form.files,[key]:e.target.files?.[0]||null}})}/></label>
     </div></div>)}
     <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setAddOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveAdd}>Save</AnimatedButton></div>
@@ -321,9 +468,10 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
    <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Vehicle Document" size="lg">
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
     <div className="form-grid"><label>Certificate Type<select value={update.certificateType} onChange={e=>changeCertificateType(e.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
-     {certificateNumberLabels[update.certificateType]&&<label>{certificateNumberLabels[update.certificateType]}<input value={update.number} onChange={e=>setUpdate({...update,number:e.target.value})}/></label>}
-     <label>Valid From<input type="date" value={update.validFrom} onChange={e=>setUpdate({...update,validFrom:e.target.value})}/></label>
-     <label>Valid To<input type="date" value={update.validTo} onChange={e=>setUpdate({...update,validTo:e.target.value})}/></label>
+     {certificateNumberLabels[update.certificateType]&&<label>{certificateNumberLabels[update.certificateType]}<input value={update.number} onChange={e=>setUpdate({...update,number:e.target.value})} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(update.certificateType),update.number,row?._id)}/></label>}
+     {update.certificateType==='tax'&&<label>Receipt No.<input value={update.receiptNumber} onChange={e=>setUpdate({...update,receiptNumber:e.target.value})} onBlur={()=>warnDuplicate('receiptNumber',update.receiptNumber,row?._id)}/></label>}
+     <label>Valid From<DateInput value={update.validFrom} onChange={value=>setUpdate({...update,validFrom:value})}/></label>
+     <label>Valid To<DateInput value={update.validTo} onChange={value=>setUpdate({...update,validTo:value})}/></label>
      {update.certificateType==='registration'&&<><label>Chassis Number<input value={update.chassisNumber} onChange={e=>setUpdate({...update,chassisNumber:e.target.value})}/></label><label>Engine Number<input value={update.engineNumber} onChange={e=>setUpdate({...update,engineNumber:e.target.value})}/></label></>}
      <label>Fuel Type<select value={update.fuelType} onChange={e=>setUpdate({...update,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
      <label>Unladen Weight (Kgs)<input type="number" min="0.000001" step="any" inputMode="decimal" value={update.unladenWeightKgs} onChange={e=>setUpdate({...update,unladenWeightKgs:e.target.value})}/></label>
@@ -333,9 +481,11 @@ export function VehicleDocTab({user,Modal,AnimatedButton,Table}) {
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
    </Modal>
    <Modal open={historyOpen} onClose={()=>setHistoryOpen(false)} title="Document History" size="lg">
-    <Table headers={['Upload Date','Uploaded By','Number','Valid From','Valid To','View',...(isAdmin?['Remove']:[])]} rows={history.map(v=>[
-     formatDateDDMMMYYYY(v.uploadDate),v.uploadedByName||'-',v.number||'-',formatDateDDMMMYYYY(v.validFrom),formatDateDDMMMYYYY(v.validTo),
+    <Table headers={['Document','Upload Date','Uploaded By','Number','Valid From','Valid To','View','Download',...(isAdmin?['Remove']:[])]} rows={history.map(v=>[
+     certificateTypes.find(([type])=>type===v.certificateType)?.[1]||v.certificateType,
+     formatDateMMDDYYYY(v.uploadDate),v.uploadedByName||'-',v.number||'-',formatDateMMDDYYYY(v.validFrom),formatDateMMDDYYYY(v.validTo),
       <a key="view" href={`/api/document-registry/files/${v._id}`} target="_blank" rel="noreferrer">View</a>,
+      <a key="download" href={`/api/document-registry/files/${v._id}?download=1`}>Download</a>,
       ...(isAdmin?[<AnimatedButton key="remove" variant="red" onClick={()=>{setHistoryDeleteText('');setHistoryVersionTarget(v)}}><Trash2 size={16}/></AnimatedButton>]:[])
     ])}/>
    </Modal>
@@ -370,7 +520,16 @@ export function DriverRegisterTab({user,Modal,AnimatedButton,Table}) {
    });
    return()=>{active=false};
   },[]);
+   const warnDuplicate=(value,excludeId)=>{
+    const error=findDriverDuplicate(items,value,excludeId);
+    if(error)showToast(error,'error');
+   };
   const saveAdd=async()=>{
+   if(!isValidDateInput(form.dob)){showToast('Enter DOB as a valid MM/DD/YYYY date.','error');return;}
+   if(!validDateRangeInput(form.transportValidFrom,form.transportValidTo)||!validDateRangeInput(form.nonTransportValidFrom,form.nonTransportValidTo)){showToast('Enter valid MM/DD/YYYY dates, with Valid To after Valid From.','error');return;}
+    const duplicate=findDriverDuplicate(items,form.drivingLicenceNumber);
+    if(duplicate){showToast(duplicate,'error');return;}
+   if(['fullName','dob','drivingLicenceNumber','transportValidFrom','transportValidTo','nonTransportValidFrom','nonTransportValidTo','licensingAuthority'].some(key=>hasEnteredValue(form[key]))&&!form.file){showToast('Please upload the driver document for this section.','error');return;}
    try{
     const data=new FormData();
     for(const key of ['fullName','dob','drivingLicenceNumber','transportValidFrom','transportValidTo','nonTransportValidFrom','nonTransportValidTo','licensingAuthority','licenceType'])data.append(key,form[key]||'');
@@ -381,14 +540,19 @@ export function DriverRegisterTab({user,Modal,AnimatedButton,Table}) {
   };
   const openUpdate=row=>{
    setRow(row);const licenceType='Transport';
-   setUpdate({fullName:row.fullName||'',dob:row.dob?.slice(0,10)||'',drivingLicenceNumber:row.drivingLicenceNumber||'',licenceType,validFrom:row.transport?.validFrom?.slice(0,10)||'',validTo:row.transport?.validTo?.slice(0,10)||'',file:null});
+   setUpdate({fullName:row.fullName||'',dob:dateInputValue(row.dob),drivingLicenceNumber:row.drivingLicenceNumber||'',licenceType,validFrom:dateInputValue(row.transport?.validFrom),validTo:dateInputValue(row.transport?.validTo),file:null});
    setUpdateOpen(true);
   };
   const changeLicenceType=licenceType=>{
    const cert=licenceType==='Transport'?row?.transport:row?.nonTransport;
-   setUpdate({...update,licenceType,validFrom:cert?.validFrom?.slice(0,10)||'',validTo:cert?.validTo?.slice(0,10)||'',file:null});
+   setUpdate({...update,licenceType,validFrom:dateInputValue(cert?.validFrom),validTo:dateInputValue(cert?.validTo),file:null});
   };
   const saveUpdate=async()=>{
+   if(!isValidDateInput(update.dob)){showToast('Enter DOB as a valid MM/DD/YYYY date.','error');return;}
+   if(!validDateRangeInput(update.validFrom,update.validTo)){showToast('Enter valid MM/DD/YYYY dates, with Valid To after Valid From.','error');return;}
+   const duplicate=findDriverDuplicate(items,update.drivingLicenceNumber,row?._id);
+   if(duplicate){showToast(duplicate,'error');return;}
+   if(driverDocumentChanged(row,update)&&!update.file){showToast('Please upload the document for this change.','error');return;}
    try{
     const data=new FormData();
     for(const key of ['fullName','dob','drivingLicenceNumber','licenceType','validFrom','validTo'])data.append(key,update[key]||'');
@@ -400,6 +564,17 @@ export function DriverRegisterTab({user,Modal,AnimatedButton,Table}) {
   const openHistory=async(row,certificateType)=>{
    setRow(row);setHistory([]);
    try{const r=await axios.get('/document-registry/document-history',{params:{ownerType:'driver',ownerId:row._id,certificateType}});setHistory(r.data.items||[]);setHistoryOpen(true);}catch{setHistory([]);setHistoryOpen(true);}
+  };
+  const openAllHistory=async row=>{
+   setRow(row);setHistory([]);setHistoryOpen(true);
+   try{
+    const r=await axios.get('/document-registry/document-history',{params:{ownerType:'driver',ownerId:row._id}});
+    if(!Array.isArray(r.data?.items))throw new Error('Unexpected driver document history response');
+    setHistory(r.data.items);
+   }catch(error){
+    setHistory([]);
+    showToast(error.response?.data?.error||error.message||'Could not load document history.','error');
+   }
   };
   const removeVersion=async(version)=>{
    try{await axios.delete(`/document-registry/document-history/${version._id}`,{data:{confirmText:historyDeleteText}});setHistoryVersionTarget(null);setHistoryDeleteText('');await openHistory(row,version.certificateType);}catch(e){showToast(e.response?.data?.error||'Delete failed','error');}
@@ -419,46 +594,48 @@ export function DriverRegisterTab({user,Modal,AnimatedButton,Table}) {
    const wb=XLSX.utils.book_new();const ws=createRegistryExportSheet(headers,rows,dateColumns);XLSX.utils.book_append_sheet(wb,ws,'Driver Register');
    XLSX.writeFile(wb,`Driver_Register_${formatDateDDMMMYYYY(indiaTodayIso())}.xls`,{bookType:'biff8'});
   };
-  const filtered=items.filter(driver=>JSON.stringify(driver).toLowerCase().includes(search.trim().toLowerCase()));
+  const filtered=items.filter(driver=>String(JSON.stringify(driver)??'').toLowerCase().includes(search.trim().toLowerCase()));
   return <>
    <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Driver Register</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>setAddOpen(true)}><Plus/> Add Driver</AnimatedButton>}</div>
    <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search drivers" value={search} onChange={e=>setSearch(e.target.value)}/></div><AnimatedButton variant="ghost" onClick={download}><Download/> Download</AnimatedButton></div>
    <Table headers={['Driver Full Name','DOB','Driving Licence Number','Transport Valid From','Transport Valid To','Non-Transport Valid From','Non-Transport Valid To','Licensing Authority','View Certificate','Action']} rows={filtered.map(driver=>[
-    driver.fullName||'-',formatDateDDMMMYYYY(driver.dob),driver.drivingLicenceNumber||'-',
-    formatDateDDMMMYYYY(driver.transport?.validFrom),statusCell(driver.transport?.validTo),
-    formatDateDDMMMYYYY(driver.nonTransport?.validFrom),statusCell(driver.nonTransport?.validTo),
+    driver.fullName||'-',formatDateMMDDYYYY(driver.dob),driver.drivingLicenceNumber||'-',
+    formatDateMMDDYYYY(driver.transport?.validFrom),statusCell(driver.transport?.validTo),
+    formatDateMMDDYYYY(driver.nonTransport?.validFrom),statusCell(driver.nonTransport?.validTo),
     driver.licensingAuthority||'-',
-    <div key="history"><button className="icon-link" onClick={()=>openHistory(driver,'transport')}><Eye size={14}/> Transport</button><button className="icon-link" onClick={()=>openHistory(driver,'nonTransport')}><Eye size={14}/> Non-Transport</button></div>,
+    <div key="history"><button className="icon-link" aria-label="View all licence history" title="View all licence history" onClick={()=>openAllHistory(driver)}><ChevronDown size={14}/></button><button className="icon-link" onClick={()=>openHistory(driver,'transport')}><Eye size={14}/> Transport</button><button className="icon-link" onClick={()=>openHistory(driver,'nonTransport')}><Eye size={14}/> Non-Transport</button></div>,
     <div key="actions" className="row-actions">{canManage&&<AnimatedButton variant="blue" onClick={()=>openUpdate(driver)}><Edit3 size={16}/></AnimatedButton>}{isAdmin&&<AnimatedButton variant="red" onClick={()=>{setDeleteText('');setDeleteTarget(driver)}}><Trash2 size={16}/></AnimatedButton>}</div>
    ])}/>
    <Modal open={addOpen} onClose={()=>setAddOpen(false)} title="Add Driver" size="lg">
     <div className="form-grid">
      <label>Driver Full Name<input value={form.fullName} onChange={e=>setForm({...form,fullName:e.target.value})}/></label>
-     <label>DOB<input type="date" value={form.dob} onChange={e=>setForm({...form,dob:e.target.value})}/></label>
-     <label>Driving Licence Number<input value={form.drivingLicenceNumber} onChange={e=>setForm({...form,drivingLicenceNumber:e.target.value})}/></label>
+     <label>DOB<DateInput value={form.dob} onChange={value=>setForm({...form,dob:value})}/></label>
+     <label>Driving Licence Number<input value={form.drivingLicenceNumber} onChange={e=>setForm({...form,drivingLicenceNumber:e.target.value})} onBlur={()=>warnDuplicate(form.drivingLicenceNumber)}/></label>
      <label>Licensing Authority<input value={form.licensingAuthority} onChange={e=>setForm({...form,licensingAuthority:e.target.value})}/></label>
-     <label>Transport Valid From<input type="date" value={form.transportValidFrom} onChange={e=>setForm({...form,transportValidFrom:e.target.value})}/></label>
-     <label>Transport Valid To<input type="date" value={form.transportValidTo} onChange={e=>setForm({...form,transportValidTo:e.target.value})}/></label>
-     <label>Non-Transport Valid From<input type="date" value={form.nonTransportValidFrom} onChange={e=>setForm({...form,nonTransportValidFrom:e.target.value})}/></label>
-     <label>Non-Transport Valid To<input type="date" value={form.nonTransportValidTo} onChange={e=>setForm({...form,nonTransportValidTo:e.target.value})}/></label>
+     <label>Transport Valid From<DateInput value={form.transportValidFrom} onChange={value=>setForm({...form,transportValidFrom:value})}/></label>
+     <label>Transport Valid To<DateInput value={form.transportValidTo} onChange={value=>setForm({...form,transportValidTo:value})}/></label>
+     <label>Non-Transport Valid From<DateInput value={form.nonTransportValidFrom} onChange={value=>setForm({...form,nonTransportValidFrom:value})}/></label>
+     <label>Non-Transport Valid To<DateInput value={form.nonTransportValidTo} onChange={value=>setForm({...form,nonTransportValidTo:value})}/></label>
      <label className="span-2">Upload DL<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setForm({...form,file:e.target.files?.[0]||null})}/></label>
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setAddOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveAdd}>Save</AnimatedButton></div>
    </Modal>
    <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Driver" size="lg">
     <div className="form-grid">
      <label>Driver Full Name<input value={update.fullName} onChange={e=>setUpdate({...update,fullName:e.target.value})}/></label>
-     <label>DOB<input type="date" value={update.dob} onChange={e=>setUpdate({...update,dob:e.target.value})}/></label>
-     <label>Driving Licence Number<input value={update.drivingLicenceNumber} onChange={e=>setUpdate({...update,drivingLicenceNumber:e.target.value})}/></label>
+     <label>DOB<DateInput value={update.dob} onChange={value=>setUpdate({...update,dob:value})}/></label>
+     <label>Driving Licence Number<input value={update.drivingLicenceNumber} onChange={e=>setUpdate({...update,drivingLicenceNumber:e.target.value})} onBlur={()=>warnDuplicate(update.drivingLicenceNumber,row?._id)}/></label>
      <label>Licence Type<select value={update.licenceType} onChange={e=>changeLicenceType(e.target.value)}><option>Transport</option><option>Non-Transport</option></select></label>
-     <label>Valid From<input type="date" value={update.validFrom} onChange={e=>setUpdate({...update,validFrom:e.target.value})}/></label>
-     <label>Valid To<input type="date" value={update.validTo} onChange={e=>setUpdate({...update,validTo:e.target.value})}/></label>
+     <label>Valid From<DateInput value={update.validFrom} onChange={value=>setUpdate({...update,validFrom:value})}/></label>
+     <label>Valid To<DateInput value={update.validTo} onChange={value=>setUpdate({...update,validTo:value})}/></label>
      <label className="span-2">Upload DL<input type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>setUpdate({...update,file:e.target.files?.[0]||null})}/></label>
     </div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
    </Modal>
    <Modal open={historyOpen} onClose={()=>setHistoryOpen(false)} title="DL Document History" size="lg">
-    <Table headers={['Upload Date','Uploaded By','Number','Valid From','Valid To','View',...(isAdmin?['Remove']:[])]} rows={history.map(v=>[
-     formatDateDDMMMYYYY(v.uploadDate),v.uploadedByName||'-',v.number||'-',formatDateDDMMMYYYY(v.validFrom),formatDateDDMMMYYYY(v.validTo),
+    <Table headers={['Document','Upload Date','Uploaded By','Number','Valid From','Valid To','View','Download',...(isAdmin?['Remove']:[])]} rows={history.map(v=>[
+     v.certificateType==='transport'?'Transport':v.certificateType==='nonTransport'?'Non-Transport':v.certificateType,
+     formatDateMMDDYYYY(v.uploadDate),v.uploadedByName||'-',v.number||'-',formatDateMMDDYYYY(v.validFrom),formatDateMMDDYYYY(v.validTo),
      <a key="view" href={`/api/document-registry/files/${v._id}`} target="_blank" rel="noreferrer">View</a>,
+     <a key="download" href={`/api/document-registry/files/${v._id}?download=1`}>Download</a>,
      ...(isAdmin?[<AnimatedButton key="remove" variant="red" onClick={()=>{setHistoryDeleteText('');setHistoryVersionTarget(v)}}><Trash2 size={16}/></AnimatedButton>]:[])
     ])}/>
    </Modal>
