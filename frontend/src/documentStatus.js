@@ -70,6 +70,59 @@ export function documentStatus(validTo) {
  return documentStatusForRemaining(daysFromToday(validTo));
 }
 
+function interpolateHex(start,end,position){
+ const from=start.match(/[a-f\d]{2}/gi).map(value=>parseInt(value,16));
+ const to=end.match(/[a-f\d]{2}/gi).map(value=>parseInt(value,16));
+ return `#${from.map((value,index)=>Math.round(value+(to[index]-value)*position).toString(16).padStart(2,'0')).join('')}`;
+}
+
+function relativeLuminance(hex){
+ const channels=hex.match(/[a-f\d]{2}/gi).map(value=>parseInt(value,16)/255).map(value=>
+  value<=0.04045?value/12.92:((value+0.055)/1.055)**2
+ );
+ return 0.2126*channels[0]+0.7152*channels[1]+0.0722*channels[2];
+}
+
+function notificationStyle(className,background,border,color,darkBackground,darkBorder,darkColor){
+ return {
+  className:`notification-color ${className}`,
+  style:{
+   '--notification-background':background,
+   '--notification-border':border,
+   '--notification-color':color,
+   '--notification-dark-background':darkBackground,
+   '--notification-dark-border':darkBorder,
+   '--notification-dark-color':darkColor
+  }
+ };
+}
+
+export function getNotificationStyle(remainingDays){
+ if(!Number.isFinite(remainingDays))return notificationStyle('neutral','#f8fafc','#e2e8f0','#334155','#1f2937','#374151','#e5e7eb');
+ if(remainingDays<0)return notificationStyle('expired','#dc2626','#991b1b','#fff','#7f1d1d','#ef4444','#fff');
+ if(remainingDays===0)return notificationStyle('today','#fca5a5','#dc2626','#7f1d1d','#7f1d1d','#ef4444','#fee2e2');
+ if(remainingDays<=15){
+  const progress=(15-remainingDays)/14;
+  const background=interpolateHex('#ffedd5','#f97316',progress);
+  const border=interpolateHex('#fdba74','#c2410c',progress);
+  const lightText=(1+0.05)/(relativeLuminance(background)+0.05);
+  const darkText=Math.max(
+   (relativeLuminance(background)+0.05)/(relativeLuminance('#7c2d12')+0.05),
+   (relativeLuminance('#7c2d12')+0.05)/(relativeLuminance(background)+0.05)
+  );
+  const color=remainingDays<=5||lightText>darkText?'#fff':'#7c2d12';
+  return notificationStyle('orange',background,border,color,
+   interpolateHex('#431407','#7c2d12',progress),interpolateHex('#9a3412','#f97316',progress),'#fff7ed');
+ }
+ if(remainingDays<=30){
+  const progress=(30-remainingDays)/14;
+  return notificationStyle('yellow',interpolateHex('#fef9c3','#facc15',progress),
+   interpolateHex('#fde68a','#ca8a04',progress),'#713f12',
+   interpolateHex('#422006','#713f12',progress),interpolateHex('#854d0e','#ca8a04',progress),'#fef3c7');
+ }
+ return notificationStyle('neutral','#f8fafc','#e2e8f0','#334155','#1f2937','#374151','#e5e7eb');
+}
+
 function validCalendarDate(year,month,day) {
  if (!Number.isInteger(year)||year<1||year>9999||!Number.isInteger(month)||month<1||month>12||!Number.isInteger(day)||day<1) return false;
  const date=new Date(Date.UTC(2000,0,1));

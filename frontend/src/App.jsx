@@ -266,7 +266,7 @@ function Modal({open,onClose,title,children,size='md',disableClose=false,placeme
   <motion.div className={`modal-overlay ${right?'modal-overlay-right':''} ${bottom?'modal-overlay-bottom':''}`} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onClick={event=>{if(event.target===event.currentTarget)close()}}>
   <motion.section role="dialog" aria-modal="true" aria-label={title} className={`app-modal modal-${size} ${right?'app-modal-right':''} ${bottom?'app-modal-bottom':''}`} initial={right?{opacity:0,x:24}:bottom?{opacity:0,y:24,scale:.98}:{opacity:0,y:18,scale:.98}} animate={{opacity:1,x:0,y:0,scale:1}} exit={right?{opacity:0,x:24}:bottom?{opacity:0,y:24,scale:.98}:{opacity:0,y:18,scale:.98}} onClick={event=>event.stopPropagation()}>
    <div className="modal-head"><h2>{title}</h2><AnimatedButton variant="ghost" onClick={close} disabled={disableClose} aria-label="Close"><X size={20}/></AnimatedButton></div>
-   <div className="modal-body">{children}</div>
+   <div className="modal-body" tabIndex={size==='vehicle-document'?0:undefined}>{children}</div>
   </motion.section>
   </motion.div>
  }</AnimatePresence>,document.body)
@@ -777,10 +777,19 @@ function Skeleton(){return <div className="skeleton-grid">{[1,2,3,4].map(i=><mot
 
 function Vehicles(){
  const {user}=useAuth();
+ const location=useLocation();
  const canManage=canEdit(user,'vehicleRegistry');
  const [activeTab,setActiveTab]=useState('registry');
  const [registryTab,setRegistryTab]=useState('active');
  const [selectedVehicle,setSelectedVehicle]=useState(null);
+ const notificationVehicle=new URLSearchParams(location.search).get('vehicle')||'';
+ const notificationRequest=new URLSearchParams(location.search).get('notification')||'';
+ useEffect(()=>{
+  const params=new URLSearchParams(location.search);
+  if(params.get('tab')==='documents'&&params.get('vehicle')){
+   setActiveTab('registry');setRegistryTab('documents');setSelectedVehicle(null);
+  }
+ },[location.search]);
  const [data,setData]=useState({items:[],total:0,page:1,pages:1});const [search,setSearch]=useState('');const [status,setStatus]=useState('');const [fleet,setFleet]=useState('');const [provider,setProvider]=useState('');const [modal,setModal]=useState(false);const [edit,setEdit]=useState(null);const [deleteTarget,setDeleteTarget]=useState(null);const [deleting,setDeleting]=useState(false);const [unreg,setUnreg]=useState([]);const [form,setForm]=useState({vehicleNumber:'',fleetType:'Own Fleet',gpsLink:'Wheelseye',status:'Active'});const [saving,setSaving]=useState(false);const [pageLoading,setPageLoading]=useState(true);const [pageError,setPageError]=useState(null);
  const load=async()=>{setPageLoading(true);try{const r=await axios.get('/vehicles',{params:{search,status,fleetType:fleet,provider,page:data.page,limit:20}});setData(r.data);const u=await axios.get('/unregistered');setUnreg(u.data);setPageError(null)}catch(e){setPageError(e);showToast('Failed to load vehicles','error')}finally{setPageLoading(false)}};
  useEffect(()=>{load()},[status,fleet,provider,data.page]);useEffect(()=>{const t=setTimeout(()=>load(),300);return()=>clearTimeout(t)},[search]);
@@ -801,7 +810,7 @@ function Vehicles(){
  <div className="pagination"><AnimatedButton variant="ghost" disabled={data.page<=1} onClick={()=>setData({...data,page:data.page-1})}>Previous</AnimatedButton><span>Page {data.page} of {data.pages||1}</span><AnimatedButton variant="ghost" disabled={data.page>=data.pages} onClick={()=>setData({...data,page:data.page+1})}>Next</AnimatedButton></div>
  <Modal open={modal} onClose={()=>setModal(false)} title={edit?'Edit Vehicle':'Add New Vehicle'} disableClose={saving}><div className="form-grid"><label>Vehicle Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeVehicleRegistrationInput(e.target.value)})}/></label><label>Fleet Type<select value={form.fleetType} onChange={e=>setForm({...form,fleetType:e.target.value})}><option>Own Fleet</option><option>Contract Fleet</option></select></label><label>GPS Provider<select value={form.gpsLink} onChange={e=>setForm({...form,gpsLink:e.target.value})}><option value="" disabled>No GPS provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select></label><label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}><option>Active</option><option>Inactive</option></select></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div></Modal>
  <Modal open={Boolean(deleteTarget)} onClose={()=>{if(!deleting)setDeleteTarget(null)}} title="Delete Vehicle" disableClose={deleting}><p>Delete vehicle <b>{deleteTarget?.vehicleNumber}</b>? This action cannot be undone.</p><div className="modal-actions"><AnimatedButton variant="red" loading={deleting} onClick={confirmRemove}>Delete Vehicle</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>setDeleteTarget(null)} disabled={deleting}>Cancel</AnimatedButton></div></Modal></>}
- {registryTab==='documents'&&<VehicleDocTab selectedVehicle={selectedVehicle} user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table}/>}
+ {registryTab==='documents'&&<VehicleDocTab key={notificationRequest} selectedVehicle={selectedVehicle} user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table} searchVehicle={notificationVehicle}/>}
  </>}
  {activeTab==='drivers'&&<DriverRegisterTab user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table}/>}
  </>

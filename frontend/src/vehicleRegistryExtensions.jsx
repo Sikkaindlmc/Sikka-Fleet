@@ -1,14 +1,16 @@
 import React,{useEffect,useId,useRef,useState} from 'react';
 import {createPortal} from 'react-dom';
+import {useNavigate} from 'react-router-dom';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
 import {PDFDocument} from 'pdf-lib';
-import {Bell,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Download,Eye,Plus,Search,Trash2,Edit3} from 'lucide-react';
+import {Bell,CalendarDays,ChevronDown,ChevronLeft,ChevronRight,Download,Eye,Plus,Search,Trash2,Edit3,X} from 'lucide-react';
 import './vehicleRegistryDatePicker.css';
 import './vehicleDocumentUpload.css';
+import './documentNotifications.css';
 import {DocumentField,DocumentUploadFields} from './VehicleDocumentUpload.jsx';
 import {normalizeVehicleRegistrationInput,validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR} from './vehicleRegistration.js';
-import {dateInputToIso,dateInputValue,documentStatus,documentStatusForRemaining,formatDateDDMMMYYYY,indiaTodayIso,isValidDateInput,normalizeDateInput,parseDateInput} from './documentStatus.js';
+import {dateInputToIso,dateInputValue,documentStatus,formatDateDDMMMYYYY,getNotificationStyle,indiaTodayIso,isValidDateInput,normalizeDateInput,parseDateInput} from './documentStatus.js';
 
 const certificateTypes=[
  ['registration','Registration'],['insurance','Insurance'],['fitness','Fitness'],
@@ -26,7 +28,7 @@ function showToast(text,type='success'){
  window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
 }
 
-function DateInput({value,onChange,rangeError=''}){
+function DateInput({value,onChange,rangeError='',disabled=false}) {
  const inputId=useId();
  const controlRef=useRef(null);
  const calendarRef=useRef(null);
@@ -42,7 +44,7 @@ function DateInput({value,onChange,rangeError=''}){
  const errorMessage=rangeError||(draft&&invalidValue===draft?'Invalid date. Use dd-mmm-yyyy, e.g. 10-Nov-2027':'');
 
  useEffect(()=>{
-  if(!open)return undefined;
+  if(!open||disabled)return undefined;
   const updatePosition=()=>{
    const bounds=controlRef.current?.getBoundingClientRect();
    if(!bounds)return;
@@ -67,9 +69,10 @@ function DateInput({value,onChange,rangeError=''}){
    window.removeEventListener('resize',updatePosition);
    window.removeEventListener('scroll',updatePosition,true);
   };
- },[open]);
+ },[open,disabled]);
 
  const openCalendar=()=>{
+  if(disabled)return;
   if(!draft||isValidDateInput(draft))setInvalidValue(null);
   const date=parseDateInput(value)||parseDateInput(draft)||indiaTodayIso();
   const [year,month]=date.split('-').map(Number);
@@ -108,17 +111,17 @@ function DateInput({value,onChange,rangeError=''}){
  const dayCount=new Date(Date.UTC(cursor[0],cursor[1],0)).getUTCDate();
  const calendarCells=[...Array(firstDay).fill(null),...Array.from({length:dayCount},(_,index)=>index+1)];
  while(calendarCells.length%7)calendarCells.push(null);
- const calendar= open&&createPortal(
+ const calendar= open&&!disabled&&createPortal(
   <div ref={calendarRef} className="date-picker-calendar" style={{top:position.top,left:position.left}} role="dialog" aria-label="Choose a date">
    <div className="date-picker-calendar-header">
-    <button type="button" aria-label="Previous month" disabled={cursor[0]===1960&&cursor[1]===1} onClick={()=>changeMonth(-1)}><ChevronLeft size={17}/></button>
-    <select aria-label="Month" value={cursor[1]} onChange={event=>setCursor([cursor[0],Number(event.target.value)])}>
+    <button type="button" aria-label="Previous month" disabled={disabled||cursor[0]===1960&&cursor[1]===1} onClick={()=>changeMonth(-1)}><ChevronLeft size={17}/></button>
+    <select aria-label="Month" disabled={disabled} value={cursor[1]} onChange={event=>setCursor([cursor[0],Number(event.target.value)])}>
      {['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'].map((month,index)=><option key={month} value={index+1}>{month}</option>)}
     </select>
-    <select aria-label="Year" value={cursor[0]} onChange={event=>setCursor([Number(event.target.value),cursor[1]])}>
+    <select aria-label="Year" disabled={disabled} value={cursor[0]} onChange={event=>setCursor([Number(event.target.value),cursor[1]])}>
      {Array.from({length:101},(_,index)=>1960+index).map(year=><option key={year} value={year}>{year}</option>)}
     </select>
-    <button type="button" aria-label="Next month" disabled={cursor[0]===2060&&cursor[1]===12} onClick={()=>changeMonth(1)}><ChevronRight size={17}/></button>
+    <button type="button" aria-label="Next month" disabled={disabled||cursor[0]===2060&&cursor[1]===12} onClick={()=>changeMonth(1)}><ChevronRight size={17}/></button>
    </div>
    <div className="date-picker-calendar-grid date-picker-weekdays" aria-hidden="true">
     {['Su','Mo','Tu','We','Th','Fr','Sa'].map(day=><span key={day}>{day}</span>)}
@@ -128,7 +131,7 @@ function DateInput({value,onChange,rangeError=''}){
      if(!day)return <span key={`empty-${index}`}/>;
      const iso=`${String(cursor[0]).padStart(4,'0')}-${String(cursor[1]).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
      const classes=['date-picker-day',iso===todayIso?'today':'',iso===selectedIso?'selected':''].filter(Boolean).join(' ');
-     return <button key={iso} type="button" className={classes} aria-pressed={iso===selectedIso}
+     return <button key={iso} type="button" className={classes} aria-pressed={iso===selectedIso} disabled={disabled}
       onMouseDown={event=>event.preventDefault()} onClick={()=>selectDate(cursor[0],cursor[1],day)}>{day}</button>;
     })}
    </div>
@@ -137,14 +140,14 @@ function DateInput({value,onChange,rangeError=''}){
  );
  return <div className="date-picker">
   <div ref={controlRef} className={`date-picker-control${invalid?' invalid':''}`}>
-   <input id={inputId} type="text" inputMode="text" autoComplete="off" placeholder="10-Nov-2027" value={draft}
+   <input id={inputId} type="text" inputMode="text" autoComplete="off" placeholder="10-Nov-2027" value={draft} disabled={disabled}
     aria-invalid={invalid} aria-describedby={invalid?`${inputId}-error`:undefined}
     onFocus={openCalendar} onClick={openCalendar} onBlur={finishEntry}
     onChange={event=>{setInvalidValue(null);onChange(event.target.value)}}
     onKeyDown={event=>{
      if(event.key==='Enter'){event.preventDefault();if(finishEntry())setOpen(false)}
     }}/>
-   <button type="button" className="date-picker-toggle" aria-label="Open calendar" aria-expanded={open}
+   <button type="button" className="date-picker-toggle" aria-label="Open calendar" aria-expanded={open} disabled={disabled}
     onMouseDown={event=>event.preventDefault()} onClick={()=>open?setOpen(false):openCalendar()}>
     <CalendarDays size={18}/>
    </button>
@@ -367,21 +370,39 @@ async function prepareUpload(file,{maxSize=4*1024*1024}={}){
 function statusCell(validTo){
  const status=documentStatus(validTo);
  if (!status) return <span>-</span>;
- return <span className={`valid-status ${status.className}`}>{formatDateDDMMMYYYY(validTo)}</span>;
+ const notificationStyle=getNotificationStyle(status.remaining);
+ return <span className={`valid-status ${notificationStyle.className}`} style={notificationStyle.style}>{formatDateDDMMMYYYY(validTo)}</span>;
 }
 
-export function NotificationBell({Modal,AnimatedButton,locationKey,hasVehicleRegistryView}){
+const notificationCertificateLabels={
+ registration:'Registration',insurance:'Insurance',fitness:'Fitness',statePermit:'State Permit',
+ nationalPermit:'National Permit',tax:'Tax',puc:'PUC',transport:'Transport',nonTransport:'Non-Transport'
+};
+
+function notificationMessage(item){
+ if(item.kind==='extended')return item.message;
+ const date=item.message?.match(/\b\d{2}-[A-Za-z]{3}-\d{4}\b/)?.[0]||'';
+ const remaining=Number(item.remaining);
+ const documentName=item.targetType==='driver'
+  ?`${item.licenceType||notificationCertificateLabels[item.certificateType]||'Driving'} Licence`
+  :notificationCertificateLabels[item.certificateType]||item.certificateType||'document';
+ const subject=`${item.targetType==='driver'?'Driver':'Vehicle'} ${item.targetName||''} - ${documentName}`;
+ if(remaining<0){
+  const days=Math.abs(remaining);
+  return `${subject} expired on ${date} (${days} ${days===1?'day':'days'} ago).`;
+ }
+ if(remaining===0)return `${subject} expires TODAY (${date}).`;
+ return `${subject} is expiring on ${date}. Remaining: ${remaining} ${remaining===1?'day':'days'}.`;
+}
+
+export function NotificationBell({AnimatedButton,locationKey,hasVehicleRegistryView}){
  const [open,setOpen]=useState(false);const [items,setItems]=useState([]);
  const request=useRef(null);
- const close=()=>{
-  setOpen(false);
-  if(!hasVehicleRegistryView)return;
-  axios.get('/document-registry/notifications')
-   .then(response=>setItems(Array.isArray(response.data?.items)?response.data.items:[]))
-   .catch(error=>console.error('[Vehicle Registry] notification refresh failed',{
-    status:error.response?.status,data:error.response?.data,message:error.message
-   }));
- };
+ const notificationRequest=useRef(0);
+ const bellRef=useRef(null);const panelRef=useRef(null);
+ const navigate=useNavigate();
+ const [position,setPosition]=useState({top:80,right:12,arrowRight:24});
+ const close=()=>setOpen(false);
  useEffect(()=>{
   const load=()=>{
    if(!hasVehicleRegistryView)return Promise.resolve();
@@ -400,27 +421,105 @@ export function NotificationBell({Modal,AnimatedButton,locationKey,hasVehicleReg
   return()=>{clearInterval(timer);window.removeEventListener('document-registry-updated',load)};
  },[locationKey,hasVehicleRegistryView]);
  useEffect(()=>{
+  if(!open)return undefined;
+  const updatePosition=()=>{
+   const bounds=bellRef.current?.getBoundingClientRect();
+   if(!bounds)return;
+   const mobile=window.innerWidth<=600;
+   const panelLeft=mobile?window.innerWidth*.025:undefined;
+   setPosition({
+    top:Math.max(8,bounds.bottom+10),
+    right:mobile?'auto':Math.max(8,window.innerWidth-bounds.right),
+    left:mobile?panelLeft:'auto',
+    arrowRight:mobile?window.innerWidth-(bounds.left+bounds.width/2)-panelLeft:bounds.width/2
+   });
+  };
+  const onPointerDown=event=>{
+   if(!bellRef.current?.contains(event.target)&&!panelRef.current?.contains(event.target))close();
+  };
+  const onKeyDown=event=>{
+   if(event.key==='Escape'){event.preventDefault();close();bellRef.current?.focus()}
+  };
+  updatePosition();
+  document.addEventListener('pointerdown',onPointerDown);
+  document.addEventListener('keydown',onKeyDown);
+  window.addEventListener('resize',updatePosition);
+  window.addEventListener('scroll',updatePosition,true);
+  return()=>{
+   document.removeEventListener('pointerdown',onPointerDown);
+   document.removeEventListener('keydown',onKeyDown);
+   window.removeEventListener('resize',updatePosition);
+   window.removeEventListener('scroll',updatePosition,true);
+  };
+ },[open]);
+ useEffect(()=>{
   if(!open||!hasVehicleRegistryView)return;
   axios.post('/document-registry/notifications/seen')
    .catch(error=>console.error('[Vehicle Registry] notification seen update failed',{
     status:error.response?.status,data:error.response?.data,message:error.message
    }));
  },[open,hasVehicleRegistryView]);
+ const notifications=items.map(item=>({...item,displayMessage:notificationMessage(item)}))
+   .filter((item,index,all)=>all.findIndex(candidate=>candidate.displayMessage===item.displayMessage)===index)
+   .sort((a,b)=>{
+    if(a.kind==='extended'&&b.kind!=='extended')return 1;
+    if(b.kind==='extended'&&a.kind!=='extended')return -1;
+    return Number(a.remaining)-Number(b.remaining);
+   });
+ const groups=[
+   {label:'Expired / Today',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)<=0)},
+   {label:'Within 15 days',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)>=1&&Number(item.remaining)<=15)},
+   {label:'16 to 30 days',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)>=16&&Number(item.remaining)<=30)},
+   {label:'Validity extended',items:notifications.filter(item=>item.kind==='extended')}
+ ].filter(group=>group.items.length);
+ const openVehicleDocument=item=>{
+   if(item.targetType!=='vehicle'||!item.targetName)return;
+   close();
+   notificationRequest.current+=1;
+   navigate(`/vehicles?tab=documents&vehicle=${encodeURIComponent(item.targetName)}&notification=${notificationRequest.current}`);
+ };
  return <>
-  <AnimatedButton variant="ghost" className="notification-bell" aria-label="Document expiry notifications" onClick={()=>setOpen(!open)}>
-   <Bell size={18}/>{items.length>0&&<span className="notification-count">{items.length}</span>}
-  </AnimatedButton>
-  <Modal open={open} onClose={close} title="Document Notifications" size="md">
-   <div className="notification-list">{!hasVehicleRegistryView?<div className="no-rows">You do not have permission to view document notifications.</div>:items.length?items.map((item,i)=>
-    <div key={`${item._id||item.kind}-${i}`} className={`notification-item ${item.kind==='extended'?'extended':documentStatusForRemaining(item.remaining)?.className||'expiring'}`}>
-     {item.message}
-    </div>):<div className="no-rows">No expiry notifications</div>}</div>
-  </Modal>
+   <div ref={bellRef} className="notification-bell-anchor">
+    <AnimatedButton variant="ghost" className="notification-bell" aria-label="Document expiry notifications" aria-expanded={open} aria-controls="document-notifications-panel" onClick={()=>setOpen(value=>!value)}>
+     <Bell size={18}/>{notifications.length>0&&<span className="notification-count">{notifications.length}</span>}
+    </AnimatedButton>
+   </div>
+   {open&&createPortal(
+    <section ref={panelRef} id="document-notifications-panel" className="notification-panel" role="dialog" aria-label="Document Notifications"
+     style={{top:position.top,right:position.right,left:position.left,'--notification-arrow-right':`${position.arrowRight}px`}}>
+     <header className="notification-panel-header"><h2>Document Notifications <span>{notifications.length}</span></h2>
+      <button type="button" className="notification-panel-close" aria-label="Close notifications" onClick={close}><X size={18}/></button>
+     </header>
+     <div className="notification-panel-body">
+      {!hasVehicleRegistryView?<p className="notification-empty">You do not have permission to view document notifications.</p>
+       :groups.length?groups.map(group=><section className="notification-group" key={group.label}>
+        <h3>{group.label} <span>{group.items.length}</span></h3>
+        {group.items.map((item,index)=>{
+         const extended=item.kind==='extended';
+         const style=getNotificationStyle(Number(item.remaining));
+         const expired=!extended&&Number(item.remaining)<0;
+         const MessageTag=item.targetType==='vehicle'?'button':'div';
+         return <MessageTag key={`${item.targetType}-${item.targetId}-${item.certificateType}-${item.kind}-${index}`}
+          type={item.targetType==='vehicle'?'button':undefined}
+          className={`notification-item ${extended?'extended':'notification-color'}${expired?' is-expired':''}`}
+          style={extended?undefined:style.style}
+          onClick={item.targetType==='vehicle'?()=>openVehicleDocument(item):undefined}>
+          <span className="notification-dot" aria-hidden="true"/>
+          <span className="notification-message">{item.displayMessage}</span>
+          {expired&&<span className="notification-expired-badge">EXPIRED</span>}
+         </MessageTag>;
+        })}
+       </section>)
+       :<p className="notification-empty">No document is expiring in the next 30 days.</p>}
+     </div>
+    </section>,
+    document.body
+   )}
  </>;
 }
 
-export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table}) {
-  const [items,setItems]=useState([]);const [search,setSearch]=useState('');
+export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,searchVehicle=''}) {
+  const [items,setItems]=useState([]);const [search,setSearch]=useState(searchVehicle);
   const [addOpen,setAddOpen]=useState(false);const [updateOpen,setUpdateOpen]=useState(false);
   const [renewalOpen,setRenewalOpen]=useState(false);const [renewalType,setRenewalType]=useState('');
   const [renewalForm,setRenewalForm]=useState({number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
@@ -429,14 +528,30 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
   const [historyVersionTarget,setHistoryVersionTarget]=useState(null);const [historyDeleteText,setHistoryDeleteText]=useState('');
   const [historyEditOpen,setHistoryEditOpen]=useState(false);const [historyEditVersion,setHistoryEditVersion]=useState(null);
   const [historyEdit,setHistoryEdit]=useState({number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
+  const [addSaving,setAddSaving]=useState(false);const [updateSaving,setUpdateSaving]=useState(false);
+  const [addError,setAddError]=useState('');const [updateError,setUpdateError]=useState('');
+  const addFormRef=useRef(null);const updateFormRef=useRef(null);
   const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',taxReceiptNumber:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
    [`${key}Number`,''],[`${key}ValidFrom`,''],[`${key}ValidTo`,'']
   ])),files:{}});
+  const emptyUpdate=()=>({certificateType:'registration',number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
   const [form,setForm]=useState(empty());
-  const [update,setUpdate]=useState({certificateType:'registration',number:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
+  const [update,setUpdate]=useState(emptyUpdate);
   const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.edit===true);
   const isAdmin=Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
   const load=async()=>{const result=await loadRegistryItems('/document-registry/vehicle-documents','vehicle documents');if(result)setItems(result)};
+  const reportFormError=(setError,formRef,message,field)=>{
+   setError(message);showToast(message,'error');
+   requestAnimationFrame(()=>formRef.current?.querySelector(`[data-document-field="${field}"]`)?.scrollIntoView({block:'center',behavior:'smooth'}));
+  };
+  const closeAdd=()=>{
+   if(addSaving)return;
+   setAddOpen(false);setForm(empty());setAddError('');
+  };
+  const closeUpdate=()=>{
+   if(updateSaving)return;
+   setUpdateOpen(false);setUpdate(emptyUpdate());setUpdateError('');
+  };
   useEffect(()=>{
    let active=true;
    loadRegistryItems('/document-registry/vehicle-documents','vehicle documents').then(result=>{
@@ -471,19 +586,37 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    if(error)showToast(error,'error');
   };
   const saveAdd=async()=>{
+   if(addSaving)return;
    const check=validateVehicleRegistration(form.vehicleNumber);
-   if(!check.valid){showToast(VEHICLE_REGISTRATION_ERROR,'error');return;}
-   if(certificateTypes.some(([key])=>dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]))){
-    showToast('Valid To must be after Valid From','error');return;
+   if(!check.valid){reportFormError(setAddError,addFormRef,VEHICLE_REGISTRATION_ERROR,'vehicleNumber');return;}
+   const outOfOrder=certificateTypes.find(([key])=>dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]));
+   if(outOfOrder){
+    reportFormError(setAddError,addFormRef,'Valid To must be after Valid From',`${outOfOrder[0]}ValidTo`);return;
    }
-   if(!certificateTypes.every(([key])=>validDateRangeInput(form[`${key}ValidFrom`],form[`${key}ValidTo`]))){showToast('Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.','error');return;}
+   const invalidDate=certificateTypes.find(([key])=>!validDateRangeInput(form[`${key}ValidFrom`],form[`${key}ValidTo`]));
+   if(invalidDate){
+    const [key]=invalidDate;
+    const field=!parseDateInput(form[`${key}ValidFrom`])?`${key}ValidFrom`:`${key}ValidTo`;
+    reportFormError(setAddError,addFormRef,'Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.',field);return;
+   }
    const duplicate=findVehicleDocumentDuplicate(items,vehicleAddDuplicateChecks(form));
-   if(duplicate){showToast(duplicate,'error');return;}
-   const missingUpload=certificateTypes.find(([key])=>certificateSectionHasValues(form,key)&&!form.files[key]);
-   if(missingUpload){showToast(`Please upload the ${missingUpload[1]} document for this section.`,'error');return;}
-   if(!validPositiveWeights(form)){
-    showToast(weightRangeInvalid(form)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.','error');return;
+   if(duplicate){
+    const duplicateCheck=vehicleAddDuplicateChecks(form).find(candidate=>findVehicleDocumentDuplicate(items,[candidate]));
+    const duplicateField=duplicateCheck?.field==='vehicleNumber'?'vehicleNumber'
+     :duplicateCheck?.field==='policyNumber'?'insuranceNumber'
+     :duplicateCheck?.field==='permitNumber'
+      ?duplicateCheck.value===form.statePermitNumber?'statePermitNumber':'nationalPermitNumber'
+      :duplicateCheck?.field==='receiptNumber'?'taxReceiptNumber'
+       :duplicateCheck?.field==='applicationNumber'?'taxNumber':'pucNumber';
+    reportFormError(setAddError,addFormRef,duplicate,duplicateField);return;
    }
+   const missingUpload=certificateTypes.find(([key])=>certificateSectionHasValues(form,key)&&!form.files[key]);
+   if(missingUpload){reportFormError(setAddError,addFormRef,`Please upload the ${missingUpload[1]} document for this section.`,`${missingUpload[0]}File`);return;}
+   if(!validPositiveWeights(form)){
+    const field=weightRangeInvalid(form)||!validPositiveWeights({...form,ladenGvWeightKgs:''})?'ladenGvWeightKgs':'unladenWeightKgs';
+    reportFormError(setAddError,addFormRef,weightRangeInvalid(form)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.',field);return;
+   }
+   setAddError('');setAddSaving(true);
    try{
     const data=new FormData();data.append('vehicleNumber',check.normalized);data.append('chassisNumber',form.chassisNumber);data.append('engineNumber',form.engineNumber);
     data.append('fuelType',form.fuelType);data.append('unladenWeightKgs',form.unladenWeightKgs);data.append('ladenGvWeightKgs',form.ladenGvWeightKgs);
@@ -498,11 +631,15 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      }
     }
     await axios.post('/document-registry/vehicle-documents',data,{headers:{'Content-Type':'multipart/form-data'}});
-    showToast('Vehicle document added');setAddOpen(false);setForm(empty());notifyRegistryUpdated();load();
-   }catch(e){showToast(e.response?.data?.error||e.message||'Save failed','error');}
+    setAddOpen(false);setForm(empty());setAddError('');notifyRegistryUpdated();await load();
+    showToast('Vehicle document saved successfully');
+   }catch(e){
+    const message=e.response?.data?.error||e.message||'Save failed';
+    setAddError(message);showToast(message,'error');
+   }finally{setAddSaving(false);}
   };
   const openUpdate=row=>{
-   setRow(row);setUpdate({certificateType:'registration',number:row.registration?.number||'',receiptNumber:'',validFrom:dateInputValue(row.registration?.validFrom),validTo:dateInputValue(row.registration?.validTo),chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
+   setRow(row);setUpdateError('');setUpdate({certificateType:'registration',number:row.registration?.number||'',receiptNumber:'',validFrom:dateInputValue(row.registration?.validFrom),validTo:dateInputValue(row.registration?.validTo),chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
   };
   const changeCertificateType=value=>{
    const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',receiptNumber:value==='tax'?cert?.receiptNumber||'':'',validFrom:dateInputValue(cert?.validFrom),validTo:dateInputValue(cert?.validTo),chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
@@ -559,14 +696,23 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    }catch(error){showToast(error.response?.data?.error||error.message||'Update failed','error');}
   };
   const saveUpdate=async()=>{
-   if(dateRangeOrderInvalid(update.validFrom,update.validTo)){showToast('Valid To must be after Valid From','error');return;}
-   if(!validDateRangeInput(update.validFrom,update.validTo)){showToast('Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.','error');return;}
-   const duplicate=findVehicleDocumentDuplicate(items,vehicleUpdateDuplicateChecks(update),row?._id);
-   if(duplicate){showToast(duplicate,'error');return;}
-   if(vehicleCertificateChanged(row,update)&&!update.file){showToast('Please upload the document for this change.','error');return;}
-   if(!validPositiveWeights(update)){
-    showToast(weightRangeInvalid(update)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.','error');return;
+   if(updateSaving)return;
+   if(dateRangeOrderInvalid(update.validFrom,update.validTo)){reportFormError(setUpdateError,updateFormRef,'Valid To must be after Valid From','validTo');return;}
+   if(!validDateRangeInput(update.validFrom,update.validTo)){
+    const field=!parseDateInput(update.validFrom)?'validFrom':'validTo';
+    reportFormError(setUpdateError,updateFormRef,'Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.',field);return;
    }
+   const duplicate=findVehicleDocumentDuplicate(items,vehicleUpdateDuplicateChecks(update),row?._id);
+   if(duplicate){
+    const duplicateCheck=vehicleUpdateDuplicateChecks(update).find(candidate=>findVehicleDocumentDuplicate(items,[candidate],row?._id));
+    reportFormError(setUpdateError,updateFormRef,duplicate,duplicateCheck?.field==='receiptNumber'?'receiptNumber':'number');return;
+   }
+   if(vehicleCertificateChanged(row,update)&&!update.file){reportFormError(setUpdateError,updateFormRef,'Please upload the document for this change.','documentFile');return;}
+   if(!validPositiveWeights(update)){
+    const field=weightRangeInvalid(update)||!validPositiveWeights({...update,ladenGvWeightKgs:''})?'ladenGvWeightKgs':'unladenWeightKgs';
+    reportFormError(setUpdateError,updateFormRef,weightRangeInvalid(update)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.',field);return;
+   }
+   setUpdateError('');setUpdateSaving(true);
    try{
     const data=new FormData();data.append('certificateType',update.certificateType);
     data.append('number',certificateNumberLabels[update.certificateType]===null
@@ -580,8 +726,12 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      data.append('originalSize',String(prepared.originalSize));data.append('sizeMessage',prepared.sizeMessage||'');
     }
     await axios.put(`/document-registry/vehicle-documents/${row._id}`,data,{headers:{'Content-Type':'multipart/form-data'}});
-    showToast('Vehicle document updated');setUpdateOpen(false);notifyRegistryUpdated();load();
-   }catch(e){showToast(e.response?.data?.error||e.message||'Update failed','error');}
+    setUpdateOpen(false);setUpdate(emptyUpdate());setUpdateError('');notifyRegistryUpdated();await load();
+    showToast('Vehicle document saved successfully');
+   }catch(e){
+    const message=e.response?.data?.error||e.message||'Update failed';
+    setUpdateError(message);showToast(message,'error');
+   }finally{setUpdateSaving(false);}
   };
   const openHistory=async(row,type)=>{
    setRow(row);setHistory([]);setHistoryOpen(true);
@@ -726,7 +876,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
    XLSX.writeFile(wb,`Vehicle_Doc_History_${formatDateDDMMMYYYY(indiaTodayIso())}.xls`,{bookType:'biff8'});
   };
   return <>
-   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm({...empty(),vehicleNumber:selectedVehicle?.vehicleNumber||''});setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
+   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm(empty());setAddError('');setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
    <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search vehicle documents" value={search} onChange={e=>setSearch(e.target.value)} /></div><AnimatedButton variant="ghost" onClick={download} aria-label="Download Excel"><Download/> Download</AnimatedButton></div>
    <Table headers={['Vehicle / Chassis / Engine','Registration','Insurance','Fitness','State Permit','National Permit','Tax','PUC','Action']}
     rows={filtered.map(item=>{
@@ -739,60 +889,64 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
        :<AnimatedButton variant="blue" onClick={()=>openUpdate(item)}><Edit3 size={16}/></AnimatedButton>)}{isAdmin&&<AnimatedButton variant="red" onClick={()=>{setDeleteText('');setDeleteTarget(item)}}><Trash2 size={16}/></AnimatedButton>}</div>
      ];
     })}/>
-   <Modal open={addOpen} onClose={()=>setAddOpen(false)} title="Add Vehicle Document" size="document">
-    <div className="form-grid vehicle-document-form-grid">
-     <label className="span-2">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/></label>
-     <label>Fuel Type<select value={form.fuelType} onChange={e=>setForm({...form,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
-    </div>
+   <Modal open={addOpen} onClose={closeAdd} title="Add Vehicle Document" size="vehicle-document" disableClose={addSaving}>
+    <div ref={addFormRef} className={`vehicle-document-form-content${addSaving?' is-saving':''}`} aria-busy={addSaving}>
+    {addError&&<div className="vehicle-document-form-error" role="alert">{addError}</div>}
+    <fieldset className="vehicle-document-fieldset" disabled={addSaving}>
+     <div className="form-grid vehicle-document-form-grid">
+      <label className="span-2" data-document-field="vehicleNumber">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/></label>
+      <label>Fuel Type<select value={form.fuelType} onChange={e=>setForm({...form,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
+     </div>
+    </fieldset>
     {certificateTypes.map(([key,label])=>{
 
      const rangeError=dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]);
-     return <div className="certificate-section" key={key}><h3>{label} Certificate</h3>
-      <DocumentUploadFields file={form.files[key]}
+     return <div className={`certificate-section certificate-section-${key}`} key={key}><h3>{label} Certificate</h3>
+      <DocumentUploadFields file={form.files[key]} disabled={addSaving} fieldKey={`${key}File`}
        onFileChange={file=>selectDocumentFile('add',key,file,setForm)}>
        <div className="form-grid vehicle-document-form-grid">
         {key==='registration'&&<>
-         <DocumentField label="Chassis Number">
+         <DocumentField className="vehicle-document-chassis-field" label="Chassis Number">
           <input value={form.chassisNumber} onChange={event=>{
            setForm({...form,chassisNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
 
           }}/>
          </DocumentField>
-         <DocumentField label="Engine Number">
+         <DocumentField className="vehicle-document-engine-field" label="Engine Number">
           <input value={form.engineNumber} onChange={event=>{
            setForm({...form,engineNumber:event.target.value.toUpperCase().replace(/\s/g,'')});
 
           }}/>
          </DocumentField>
-         <DocumentField label="Unladen Weight (Kgs)">
+         <DocumentField className="vehicle-document-unladen-field" fieldKey="unladenWeightKgs" label="Unladen Weight (Kgs)">
           <input type="number" min="0.000001" step="any" inputMode="decimal" value={form.unladenWeightKgs}
            onChange={event=>{setForm({...form,unladenWeightKgs:event.target.value})}}/>
          </DocumentField>
-         <DocumentField label="Laden / GV Weight (Kgs)">
+         <DocumentField className="vehicle-document-laden-field" fieldKey="ladenGvWeightKgs" label="Laden / GV Weight (Kgs)">
           <input type="number" min="0.000001" step="any" inputMode="decimal" value={form.ladenGvWeightKgs}
            onChange={event=>{setForm({...form,ladenGvWeightKgs:event.target.value})}}/>
          </DocumentField>
          <label>Net Passing Weight (MT)<input readOnly value={netPassingWeight(form.unladenWeightKgs,form.ladenGvWeightKgs)}/></label>
         </>}
-        {certificateNumberLabels[key]&&<DocumentField className="vehicle-document-number-field" label={certificateNumberLabels[key]}>
+        {certificateNumberLabels[key]&&<DocumentField className="vehicle-document-number-field" fieldKey={`${key}Number`} label={certificateNumberLabels[key]}>
          <input value={form[`${key}Number`]} onChange={event=>{
           setForm({...form,[`${key}Number`]:event.target.value});
 
          }} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(key),form[`${key}Number`])}/>
         </DocumentField>}
-        {key==='tax'&&<DocumentField className="vehicle-document-number-field" label="Receipt No.">
+        {key==='tax'&&<DocumentField className="vehicle-document-number-field vehicle-document-receipt-field" fieldKey="taxReceiptNumber" label="Receipt No.">
          <input value={form.taxReceiptNumber} onChange={event=>{
           setForm({...form,taxReceiptNumber:event.target.value});
 
          }} onBlur={()=>warnDuplicate('receiptNumber',form.taxReceiptNumber)}/>
         </DocumentField>}
-        <DocumentField label="Valid From">
-         <DateInput value={form[`${key}ValidFrom`]} onChange={value=>{
+        <DocumentField className="vehicle-document-valid-from-field" fieldKey={`${key}ValidFrom`} label="Valid From">
+         <DateInput disabled={addSaving} value={form[`${key}ValidFrom`]} onChange={value=>{
           setForm({...form,[`${key}ValidFrom`]:value});
          }}/>
         </DocumentField>
-        <DocumentField label="Valid To">
-         <DateInput value={form[`${key}ValidTo`]} rangeError={rangeError?'Valid To must be after Valid From':''}
+        <DocumentField className="vehicle-document-valid-to-field" fieldKey={`${key}ValidTo`} label="Valid To">
+         <DateInput disabled={addSaving} value={form[`${key}ValidTo`]} rangeError={rangeError?'Valid To must be after Valid From':''}
           onChange={value=>{setForm({...form,[`${key}ValidTo`]:value})}}/>
         </DocumentField>
        </div>
@@ -800,31 +954,34 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
       </DocumentUploadFields>
      </div>;
     })}
-    <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setAddOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveAdd}>Save</AnimatedButton></div>
+    </div>
+    <div className="modal-actions"><AnimatedButton variant="red" disabled={addSaving} onClick={closeAdd}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={addSaving} onClick={saveAdd}>{addSaving?'Saving...':'Save'}</AnimatedButton></div>
    </Modal>
-   <Modal open={updateOpen} onClose={()=>setUpdateOpen(false)} title="Update Vehicle Document" size="document">
+   <Modal open={updateOpen} onClose={closeUpdate} title="Update Vehicle Document" size="vehicle-document" disableClose={updateSaving}>
+    <div ref={updateFormRef} className={`vehicle-document-form-content${updateSaving?' is-saving':''}`} aria-busy={updateSaving}>
+    {updateError&&<div className="vehicle-document-form-error" role="alert">{updateError}</div>}
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
-    <label className="vehicle-document-type-field">Certificate Type<select value={update.certificateType} onChange={event=>changeCertificateType(event.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
-    <DocumentUploadFields file={update.file}
+    <label className="vehicle-document-type-field">Certificate Type<select disabled={updateSaving} value={update.certificateType} onChange={event=>changeCertificateType(event.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
+    <DocumentUploadFields file={update.file} disabled={updateSaving} fieldKey="documentFile" className={`certificate-section-${updateSection}`}
      onFileChange={file=>selectDocumentFile('update',updateSection,file,setUpdate)}>
      <div className="form-grid vehicle-document-form-grid">
-      {certificateNumberLabels[updateSection]&&<DocumentField className="vehicle-document-number-field" label={certificateNumberLabels[updateSection]}>
+      {certificateNumberLabels[updateSection]&&<DocumentField className="vehicle-document-number-field" fieldKey="number" label={certificateNumberLabels[updateSection]}>
        <input value={update.number} onChange={event=>{
         setUpdate({...update,number:event.target.value});
        }} onBlur={()=>warnDuplicate(vehicleCertificateDuplicateField(updateSection),update.number,row?._id)}/>
       </DocumentField>}
-      {updateSection==='tax'&&<DocumentField className="vehicle-document-number-field" label="Receipt No.">
+      {updateSection==='tax'&&<DocumentField className="vehicle-document-number-field vehicle-document-receipt-field" fieldKey="receiptNumber" label="Receipt No.">
        <input value={update.receiptNumber} onChange={event=>{
         setUpdate({...update,receiptNumber:event.target.value});
        }} onBlur={()=>warnDuplicate('receiptNumber',update.receiptNumber,row?._id)}/>
       </DocumentField>}
-      <DocumentField label="Valid From">
-       <DateInput value={update.validFrom} onChange={value=>{
+      <DocumentField className="vehicle-document-valid-from-field" fieldKey="validFrom" label="Valid From">
+       <DateInput disabled={updateSaving} value={update.validFrom} onChange={value=>{
         setUpdate({...update,validFrom:value});
        }}/>
       </DocumentField>
-      <DocumentField label="Valid To">
-       <DateInput value={update.validTo} rangeError={updateRangeError} onChange={value=>{
+      <DocumentField className="vehicle-document-valid-to-field" fieldKey="validTo" label="Valid To">
+       <DateInput disabled={updateSaving} value={update.validTo} rangeError={updateRangeError} onChange={value=>{
         setUpdate({...update,validTo:value});
        }}/>
       </DocumentField>
@@ -841,11 +998,11 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
 
         }}/>
        </DocumentField>
-       <DocumentField label="Unladen Weight (Kgs)">
+       <DocumentField fieldKey="unladenWeightKgs" label="Unladen Weight (Kgs)">
         <input type="number" min="0.000001" step="any" inputMode="decimal" value={update.unladenWeightKgs}
          onChange={event=>{setUpdate({...update,unladenWeightKgs:event.target.value})}}/>
        </DocumentField>
-       <DocumentField label="Laden / GV Weight (Kgs)">
+       <DocumentField fieldKey="ladenGvWeightKgs" label="Laden / GV Weight (Kgs)">
         <input type="number" min="0.000001" step="any" inputMode="decimal" value={update.ladenGvWeightKgs}
          onChange={event=>{setUpdate({...update,ladenGvWeightKgs:event.target.value})}}/>
        </DocumentField>
@@ -855,7 +1012,8 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table})
      </div>
      {updateSection==='registration'&&weightRangeInvalid(update)&&<div className="vehicle-document-validation-error">Laden / GV Weight must be greater than Unladen Weight.</div>}
     </DocumentUploadFields>
-    <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setUpdateOpen(false)}>Cancel</AnimatedButton><AnimatedButton variant="green" onClick={saveUpdate}>Save</AnimatedButton></div>
+    </div>
+    <div className="modal-actions"><AnimatedButton variant="red" disabled={updateSaving} onClick={closeUpdate}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={updateSaving} onClick={saveUpdate}>{updateSaving?'Saving...':'Save'}</AnimatedButton></div>
    </Modal>
    <Modal open={renewalOpen} onClose={()=>setRenewalOpen(false)} title="Update Expiring Certificate" size="document">
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
