@@ -6,7 +6,7 @@ const {parseRegistryDate,parseRegistryDatePair}=require('../services/vehicleRegi
 const {VehicleDocument}=require('../models');
 
 async function withRouter(models,run,{
- memoryStorage=false,isAdmin=false,requireAdmin=(req,res,next)=>next()
+ memoryStorage=false,isAdmin=false,requireAdmin=(req,res,next)=>next(),documentExtractor
 }={}) {
  const previousVercel=process.env.VERCEL;
  if(memoryStorage)process.env.VERCEL='1';
@@ -20,7 +20,7 @@ async function withRouter(models,run,{
   const permission=()=> (req,res,next)=>next();
   app.use(express.json());
   app.use('/api/document-registry',createVehicleRegistryRouter({
-   models,auth,permission,requireAdmin,audit:async()=>{}
+   models,auth,permission,requireAdmin,audit:async()=>{},documentExtractor
   }));
   server=app.listen(0,'127.0.0.1');
   await new Promise(resolve=>server.once('listening',resolve));
@@ -51,6 +51,31 @@ function dateInputOffset(days){
  const date=new Date(Date.UTC(values.year,values.month-1,values.day+days));
  return `${String(date.getUTCMonth()+1).padStart(2,'0')}/${String(date.getUTCDate()).padStart(2,'0')}/${date.getUTCFullYear()}`;
 }
+
+test('extract-document requires an uploaded file and forwards scoped vehicle context',async()=>{
+ let extractionRequest;
+ await withRouter({},async url=>{
+  const form=new FormData();
+  form.append('documentType','tax');
+  form.append('vehicleNumber','MH12AB1234');
+  form.append('masterChassisNumber','CHASSIS1');
+  form.append('masterEngineNumber','ENGINE1');
+  form.append('file',new Blob([Buffer.from([137,80,78,71,13,10,26,10])],{type:'image/png'}),'tax.png');
+  const response=await fetch(`${url}/extract-document`,{method:'POST',body:form});
+  assert.equal(response.status,200);
+  assert.deepEqual(await response.json(),{fields:{application_number:'APP-1'},warnings:[]});
+ },{
+  documentExtractor:async request=>{
+   extractionRequest=request;
+   return {fields:{application_number:'APP-1'},warnings:[]};
+  }
+ });
+ assert.equal(extractionRequest.documentType,'tax');
+ assert.equal(extractionRequest.vehicleContext.vehicleNumber,'MH12AB1234');
+ assert.equal(extractionRequest.vehicleContext.chassisNumber,'CHASSIS1');
+ assert.equal(extractionRequest.vehicleContext.engineNumber,'ENGINE1');
+ assert.equal(extractionRequest.file.mimetype,'image/png');
+});
 
 test('persists Tax Receipt No. separately from Application No. on create',async()=>{
  let created,version;
@@ -109,6 +134,32 @@ test('allows an empty vehicle document section but requires its attachment when 
  });
 });
 
+test('requires an RC attachment when registration details are entered',async()=>{
+ let createCalled=false;
+ const models={VehicleDocument:{
+  find:findRecords([]),
+  exists:async()=>false,
+  create:async payload=>(createCalled=true,payload)
+ }};
+ await withRouter(models,async url=>{
+  const form=new FormData();
+  form.append('vehicleNumber','MH12AB1234');
+  form.append('chassisNumber','CHASSIS1');
+  form.append('unladenWeightKgs','1000');
+  form.append('ladenGvWeightKgs','900');
+  const invalidWeights=await fetch(`${url}/vehicle-documents`,{method:'POST',body:form});
+  assert.equal(invalidWeights.status,400);
+  assert.match((await invalidWeights.json()).error,/Laden.GV Weight must be greater/);
+  assert.equal(createCalled,false);
+
+  form.set('ladenGvWeightKgs','1500');
+  const missingFile=await fetch(`${url}/vehicle-documents`,{method:'POST',body:form});
+  assert.equal(missingFile.status,400);
+  assert.match((await missingFile.json()).error,/Please upload the Registration document/);
+  assert.equal(createCalled,false);
+ });
+});
+
 test('rejects invalid vehicle document dates before saving',async()=>{
  let createCalled=false;
  const models={VehicleDocument:{
@@ -124,7 +175,7 @@ test('rejects invalid vehicle document dates before saving',async()=>{
    form.append('taxValidTo','01/05/2027');
    const response=await fetch(`${url}/vehicle-documents`,{method:'POST',body:form});
    assert.equal(response.status,400);
-   assert.match((await response.json()).error,/valid MM\/DD\/YYYY/);
+   assert.match((await response.json()).error,/valid calendar dates/);
   }
   assert.equal(createCalled,false);
  });
@@ -283,7 +334,7 @@ test('registry date ranges reject incomplete and reversed dates',()=>{
  assert.equal(parseRegistryDatePair('12/14/2026','12/14/2026',{allowSameDate:true}).values.validFrom.toISOString(),'2026-12-13T18:30:00.000Z');
 });
 
-test('history edits allow same-day validity only with an uploaded document',async()=>{
+test('history edits require increasing validity dates and an uploaded document',async()=>{
  let version,saveCalled=false;
  const document={
   _id:'vehicle-id',vehicleNumber:'MH12AB1234',
@@ -295,17 +346,22 @@ test('history edits allow same-day validity only with an uploaded document',asyn
   DocumentVersion:{create:async payload=>(version={_id:'new-version-id',...payload})}
  };
  await withRouter(models,async url=>{
-  const makeForm=(includeFile,renewal=false)=>{
+  const makeForm=(includeFile,renewal=false,validTo='01/05/2027')=>{
    const form=new FormData();
    form.append('certificateType','insurance');
    form.append('number','POL-1');
    form.append('validFrom','12/14/2026');
-   form.append('validTo','12/14/2026');
+   form.append('validTo',validTo);
    form.append('historyEdit','true');
    if(renewal)form.append('renewal','true');
    if(includeFile)appendDocumentFile(form);
    return form;
   };
+  const sameDay=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(true,false,'12/14/2026')});
+  assert.equal(sameDay.status,400);
+  assert.match((await sameDay.json()).error,/Valid To must be after Valid From/);
+  assert.equal(saveCalled,false);
+
   const missingFile=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(false)});
   assert.equal(missingFile.status,400);
   assert.match((await missingFile.json()).error,/Please upload the document for this change/);
@@ -314,7 +370,7 @@ test('history edits allow same-day validity only with an uploaded document',asyn
   const saved=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(true)});
   assert.equal(saved.status,200);
   assert.equal(document.insurance.validFrom.toISOString(),'2026-12-13T18:30:00.000Z');
-  assert.equal(document.insurance.validTo.toISOString(),'2026-12-13T18:30:00.000Z');
+  assert.equal(document.insurance.validTo.toISOString(),'2027-01-04T18:30:00.000Z');
   assert.equal(version.number,'POL-1');
   const missingRenewalFile=await fetch(`${url}/vehicle-documents/${document._id}`,{method:'PUT',body:makeForm(false,true)});
   assert.equal(missingRenewalFile.status,400);

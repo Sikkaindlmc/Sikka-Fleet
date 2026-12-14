@@ -1,29 +1,35 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
- constrainDateInput,dateInputValue,daysFromToday,formatDateMMDDYYYY,indiaTodayIso,isValidDateInput
+ dateInputToIso,dateInputValue,daysFromToday,formatDateDDMMMYYYY,indiaTodayIso,isValidDateInput,
+ normalizeDateInput,parseDateInput
 } from '../src/documentStatus.js';
 
-test('date input enforces MM/DD/YYYY component widths',()=>{
- assert.equal(constrainDateInput('12/14/2026'),'12/14/2026');
- assert.equal(constrainDateInput('12142026'),'12/14/2026');
- assert.equal(constrainDateInput('12/14/20266'),null);
- assert.equal(constrainDateInput('123/14/2026'),null);
- assert.equal(constrainDateInput('12/145/2026'),null);
- assert.equal(isValidDateInput('12/14/2026'),true);
- assert.equal(isValidDateInput('01/05/2027'),true);
- assert.equal(isValidDateInput('1/14/2026'),false);
- assert.equal(isValidDateInput('12/5/2026'),false);
- assert.equal(isValidDateInput('13/14/2026'),false);
- assert.equal(isValidDateInput('02/30/2026'),false);
+test('date input accepts and normalizes the supported formats',()=>{
+ assert.equal(parseDateInput('10-Nov-2027'),'2027-11-10');
+ assert.equal(parseDateInput('10/11/2027'),'2027-11-10');
+ assert.equal(parseDateInput('10-11-2027'),'2027-11-10');
+ assert.equal(normalizeDateInput('10/11/2027'),'10-Nov-2027');
+ assert.equal(normalizeDateInput('05-jan-2026'),'05-Jan-2026');
+ assert.equal(dateInputToIso('14-Dec-2026'),'2026-12-14');
+ assert.equal(dateInputToIso(''),'');
 });
 
-test('date formatting preserves calendar days across stored IST timestamps',()=>{
- assert.equal(isValidDateInput('02/29/2024'),true);
- assert.equal(isValidDateInput('02/29/2026'),false);
- assert.equal(dateInputValue('2026-12-13T18:30:00.000Z'),'12/14/2026');
- assert.equal(formatDateMMDDYYYY('2026-12-13T18:30:00.000Z'),'12/14/2026');
- assert.equal(formatDateMMDDYYYY('2026-12-14'),'12/14/2026');
+test('date input requires two-digit day and month, a four-digit year, and a real date',()=>{
+ for(const date of ['1-Nov-2027','10/1/2027','10/11/202','10/11/20277','32-Jan-2027','31-Feb-2027','10/13/2027','29-Feb-2026']){
+  assert.equal(isValidDateInput(date),false,date);
+ }
+ assert.equal(isValidDateInput('29-Feb-2024'),true);
+ assert.equal(isValidDateInput('10-Nov-2027'),true);
+ assert.equal(isValidDateInput('10/11/2027'),true);
+});
+
+test('date display and ISO conversion preserve India calendar days',()=>{
+ const storedTimestamp=new Date('2026-12-14T00:00:00+05:30').toISOString();
+ assert.equal(dateInputToIso('14-Dec-2026'),'2026-12-14');
+ assert.equal(dateInputValue(storedTimestamp),'14-Dec-2026');
+ assert.equal(formatDateDDMMMYYYY(storedTimestamp),'14-Dec-2026');
+ assert.equal(dateInputValue('2026-12-14'),'14-Dec-2026');
 });
 
 test('expiry-day calculations use the stored calendar date in India',()=>{

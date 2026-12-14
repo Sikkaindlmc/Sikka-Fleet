@@ -8,6 +8,8 @@ export const DOCUMENT_STATUS_RANGES = {
  mediumRed: [2,0]
 };
 
+const MONTH_NAMES=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+
 export function indiaTodayIso() {
  const parts = new Intl.DateTimeFormat('en-CA', {
   timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'
@@ -33,6 +35,8 @@ function datePartsInIndia(value) {
   const parts=isoMatch.slice(1).map(Number);
   return validCalendarDate(parts[0],parts[1],parts[2])?parts:null;
  }
+ const parsedPickerInput=parseDateInput(raw);
+ if (parsedPickerInput) return parsedPickerInput.split('-').map(Number);
  const parsedInput=parseDateMMDDYYYY(raw);
  if (parsedInput) return parsedInput.split('-').map(Number);
  const date=new Date(raw);
@@ -81,6 +85,39 @@ export function parseDateMMDDYYYY(value) {
  return `${year}-${month}-${day}`;
 }
 
+export function parseDateInput(value) {
+ const raw=String(value??'').trim();
+ let match=/^(\d{2})-([A-Za-z]{3})-(\d{4})$/.exec(raw);
+ let day,month,year;
+ if (match) {
+  day=Number(match[1]);
+  month=MONTH_NAMES.findIndex(name=>name.toLowerCase()===match[2].toLowerCase())+1;
+  year=Number(match[3]);
+ } else {
+  match=/^(\d{2})([/-])(\d{2})\2(\d{4})$/.exec(raw);
+  if (!match) return null;
+  day=Number(match[1]);
+  month=Number(match[3]);
+  year=Number(match[4]);
+ }
+ if (!validCalendarDate(year,month,day)) return null;
+ return `${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+}
+
+export function normalizeDateInput(value) {
+ const iso=parseDateInput(value);
+ if (!iso) return null;
+ const [year,month,day]=iso.split('-');
+ return `${day}-${MONTH_NAMES[Number(month)-1]}-${year}`;
+}
+
+export function dateInputToIso(value) {
+ if (!String(value??'').trim()) return '';
+ const iso=parseDateInput(value);
+ if (!iso) throw new Error('Invalid date. Use dd-mmm-yyyy, e.g. 10-Nov-2027');
+ return iso;
+}
+
 export function constrainDateInput(value) {
  if (/[^0-9/]/.test(value)) return null;
  if (!value.includes('/')) {
@@ -96,34 +133,45 @@ export function constrainDateInput(value) {
 export function dateInputValue(value) {
  if (!value) return '';
  const raw=String(value);
+ const parsedPickerInput=parseDateInput(raw);
+ if (parsedPickerInput) return formatDateParts(parsedPickerInput.split('-').map(Number));
+ const legacyInput=parseDateMMDDYYYY(raw);
+ if (legacyInput) return formatDateParts(legacyInput.split('-').map(Number));
  const isoMatch=/^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
  if (isoMatch) {
-  const [,year,month,day]=isoMatch;
-  return validCalendarDate(Number(year),Number(month),Number(day))?`${month}/${day}/${year}`:'';
+  const parts=isoMatch.slice(1).map(Number);
+  return validCalendarDate(parts[0],parts[1],parts[2])?formatDateParts(parts):'';
  }
- if (/^\d{1,2}\/\d{1,2}\/\d{4}$/.test(raw)) return parseDateMMDDYYYY(raw)?raw:'';
- const inputDate=parseDateMMDDYYYY(raw);
- if (inputDate) return raw;
  const date=new Date(raw);
  if (!Number.isFinite(date.getTime())) return '';
- return new Intl.DateTimeFormat('en-US',{
-  timeZone:'Asia/Kolkata',month:'2-digit',day:'2-digit',year:'numeric'
- }).format(date);
+ return formatDateParts(datePartsForIndia(date));
 }
 
 export function isValidDateInput(value) {
- return parseDateMMDDYYYY(value)!==null;
+ return parseDateInput(value)!==null;
 }
 
 export function formatDateMMDDYYYY(value) {
- return dateInputValue(value)||'-';
+ const parts=datePartsInIndia(value);
+ if (!parts) return '-';
+ const [year,month,day]=parts;
+ return `${String(month).padStart(2,'0')}/${String(day).padStart(2,'0')}/${String(year).padStart(4,'0')}`;
 }
 
 export function formatDateDDMMMYYYY(value) {
  if (!value) return '-';
- const date = new Date(String(value).length===10?`${value}T00:00:00+05:30`:value);
- if (!Number.isFinite(date.getTime())) return '-';
- return new Intl.DateTimeFormat('en-GB',{
-  timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric'
- }).format(date).replace(/ /g,'-');
+ const parts=datePartsInIndia(value);
+ return parts?formatDateParts(parts):'-';
+}
+
+function datePartsForIndia(date) {
+ const parts=new Intl.DateTimeFormat('en-CA',{
+  timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'
+ }).formatToParts(date);
+ const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,Number(part.value)]));
+ return [values.year,values.month,values.day];
+}
+
+function formatDateParts([year,month,day]) {
+ return `${String(day).padStart(2,'0')}-${MONTH_NAMES[month-1]}-${String(year).padStart(4,'0')}`;
 }
