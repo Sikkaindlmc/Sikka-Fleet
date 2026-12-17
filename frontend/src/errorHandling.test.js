@@ -36,6 +36,16 @@ test('error messages safely cover null, strings, arrays, objects, and missing re
  assert.equal(getErrorMessage({response:{data:'<html>Unavailable</html>',status:502}}),'The server is temporarily unavailable. Please try again.');
 });
 
+test('structured API errors with code and message resolve to a readable string',()=>{
+ assert.equal(getErrorMessage({
+  response:{data:{code:'VALIDATION_ERROR',message:'Vehicle number is required'}}
+ }),'Vehicle number is required');
+ assert.equal(getErrorMessage({
+  response:{data:{error:{code:'UPLOAD_ERROR',message:'File is too large'}}}
+ }),'File is too large');
+ assert.equal(getErrorMessage({code:'SAVE_ERROR',message:'Save failed'}),'Save failed');
+});
+
 test('HTTP failures without response messages have safe status-specific fallbacks',()=>{
  const expected=new Map([
   [400,'The request could not be processed.'],

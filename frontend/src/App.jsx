@@ -188,10 +188,11 @@ let savedBodyOverflow='';
 let savedRootOverflow='';
 
 function ErrorPage({title,details,onRetry}){
+ const readableDetails=typeof details==='string'?details:details==null?'':getErrorMessage(details);
  return <main className="app-error-page" role="alert">
   <section className="app-error-card">
    <h1>{title}</h1>
-   {details&&<pre>{details}</pre>}
+   {readableDetails&&<pre>{readableDetails}</pre>}
    <div className="app-error-actions">
     {onRetry&&<button type="button" className="animated-btn blue" onClick={onRetry}>Retry</button>}
     <button type="button" className="animated-btn red" onClick={()=>window.location.reload()}>Reload</button>
@@ -228,7 +229,7 @@ function AnimatedButton({children,variant='blue',loading=false,disabled=false,cl
  {children}</motion.button>
 }
 
-function Modal({open,onClose,title,children,size='md',disableClose=false,placement='center'}){
+function Modal({open,onClose,title,children,size='md',disableClose=false,placement='center',closeOnBackdropClick=false}){
  const close=()=>{if(!disableClose)onClose()};
  const closeRef=useRef(()=>{if(!disableClose)onClose()});
  useEffect(()=>{closeRef.current=()=>{if(!disableClose)onClose()}},[onClose,disableClose]);
@@ -263,7 +264,7 @@ function Modal({open,onClose,title,children,size='md',disableClose=false,placeme
  const right=placement==='right';
  const bottom=placement==='bottom';
  return createPortal(<AnimatePresence>{open&&
-  <motion.div className={`modal-overlay ${right?'modal-overlay-right':''} ${bottom?'modal-overlay-bottom':''}`} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onClick={event=>{if(event.target===event.currentTarget)close()}}>
+  <motion.div className={`modal-overlay ${right?'modal-overlay-right':''} ${bottom?'modal-overlay-bottom':''}`} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}} onClick={event=>{if(closeOnBackdropClick&&event.target===event.currentTarget)close()}}>
   <motion.section role="dialog" aria-modal="true" aria-label={title} className={`app-modal modal-${size} ${right?'app-modal-right':''} ${bottom?'app-modal-bottom':''}`} initial={right?{opacity:0,x:24}:bottom?{opacity:0,y:24,scale:.98}:{opacity:0,y:18,scale:.98}} animate={{opacity:1,x:0,y:0,scale:1}} exit={right?{opacity:0,x:24}:bottom?{opacity:0,y:24,scale:.98}:{opacity:0,y:18,scale:.98}} onClick={event=>event.stopPropagation()}>
    <div className="modal-head"><h2>{title}</h2><AnimatedButton variant="ghost" onClick={close} disabled={disableClose} aria-label="Close"><X size={20}/></AnimatedButton></div>
    <div className="modal-body" tabIndex={size==='vehicle-document'?0:undefined}>{children}</div>
@@ -274,7 +275,7 @@ function Modal({open,onClose,title,children,size='md',disableClose=false,placeme
 
 function Toasts(){
  const [items,setItems]=useState([]);
- useEffect(()=>{const h=e=>{const id=Date.now();setItems(x=>[...x,{id,...e.detail}]);setTimeout(()=>setItems(x=>x.filter(i=>i.id!==id)),3500)};window.addEventListener('toast',h);return()=>window.removeEventListener('toast',h)},[]);
+ useEffect(()=>{const h=e=>{const id=Date.now();const text=typeof e.detail?.text==='string'?e.detail.text:getErrorMessage(e.detail?.text);setItems(x=>[...x,{...e.detail,id,text}]);setTimeout(()=>setItems(x=>x.filter(i=>i.id!==id)),3500)};window.addEventListener('toast',h);return()=>window.removeEventListener('toast',h)},[]);
  return <div className="toast-stack">{items.map(t=><motion.div key={t.id} className={`toast ${t.type}`} initial={{x:80,opacity:0}} animate={{x:0,opacity:1}}>{t.text}</motion.div>)}</div>
 }
 
@@ -324,7 +325,7 @@ function Login(){
   catch(e){
    setShake(true);
    setTimeout(()=>setShake(false),500);
-   const message=e.response?.data?.error||(e.response?.status===429?'Too many login attempts. Please wait 15 minutes before trying again.':e.isApiResponseError||!e.response||e.response.status>=500?'Cannot reach server':'Login failed');
+   const message=getErrorMessage(e,e.response?.status===429?'Too many login attempts. Please wait 15 minutes before trying again.':e.isApiResponseError||!e.response||e.response.status>=500?'Cannot reach server':'Login failed');
    setLoginError(message);
    showToast(message,'error');
   }finally{setLoading(false)}
@@ -875,11 +876,8 @@ function Plants(){
    setModal(false);setEdit(null);setErrors({});
    await load();
   }catch(error){
-   const responseMessage=error.response?.data?.error;
    const serverUnavailable=error.isApiResponseError||!error.response||error.response.status>=500;
-   const message=typeof responseMessage==='string'&&responseMessage
-    ?responseMessage
-    :serverUnavailable?`Cannot reach server: ${error.message}`:`Plant could not be saved (HTTP ${error.response.status})`;
+   const message=getErrorMessage(error,serverUnavailable?`Cannot reach server: ${error.message}`:`Plant could not be saved (HTTP ${error.response.status})`);
    if(error.response?.status===409)setErrors(current=>({...current,plantId:message}));
    showToast(message,'error');
   }finally{setSaving(false)}
@@ -1216,7 +1214,7 @@ function LiveTrackingPage(){
     const response=await axios.get('/settings');
     if(active){setMapSettings(response.data||{});setMapSettingsError('')}
    }catch(error){
-    if(active)setMapSettingsError(error.response?.data?.error||error.message||'Unable to refresh icon settings');
+    if(active)setMapSettingsError(getErrorMessage(error,'Unable to refresh icon settings'));
    }finally{loading=false}
   };
   const refreshOnVisible=()=>{if(!document.hidden)loadMapSettings()};
@@ -1850,7 +1848,7 @@ function AIChat({open,onClose}){
     ];
    }));
   }).catch(error=>{
-   if(active)setLatestError(error.response?.data?.error||'Latest chat could not be loaded.');
+   if(active)setLatestError(getErrorMessage(error,'Latest chat could not be loaded.'));
   }).finally(()=>{if(active)setLatestLoading(false)});
   return()=>{active=false};
  },[open,user?.username,user?.fullName]);
@@ -1888,6 +1886,7 @@ function AIChat({open,onClose}){
      ?'Sikka AI backend se connection nahi ho pa raha. API server aur frontend proxy connection check karein.'
      :error.response?.data?.text||error.response?.data?.error||
       `Sikka AI request failed${status?` (HTTP ${status})`:''}. Please try again.`;
+   const readableMessage=typeof message==='string'?message:getErrorMessage(message);
    const responseData=error.response?.data||{};
    const metadata={
     userFullName:responseData.userFullName||user?.fullName,
@@ -1896,7 +1895,7 @@ function AIChat({open,onClose}){
    };
    setMessages(current=>[
     ...current.map(item=>item.id===userMessageId?{...item,...metadata}:item),
-    {id:`answer-${Date.now()}`,from:'bot',question:prompt,...metadata,text:message||'Data nahi mila.'}
+    {id:`answer-${Date.now()}`,from:'bot',question:prompt,...metadata,text:readableMessage||'Data nahi mila.'}
    ]);
   }finally{sendInFlightRef.current=false;setLoading(false)}
  };
@@ -1909,7 +1908,7 @@ function AIChat({open,onClose}){
     try{
      const response=await axios.get('/ai/history',{params:{search:historySearch,page:1,limit:20}});
      if(active){setHistoryItems(response.data.items||[]);setHistoryPage(1);setHistoryPages(response.data.pages||1)}
-    }catch(error){if(active)setHistoryError(error.response?.data?.error||'Chat history load nahi hui.')}
+    }catch(error){if(active)setHistoryError(getErrorMessage(error,'Chat history load nahi hui.'))}
    },220);
    return()=>{active=false;clearTimeout(timer)};
   }
@@ -1923,7 +1922,7 @@ function AIChat({open,onClose}){
     try{
      const response=await axios.get('/ai/admin/chats',{params:{search:adminSearch,username:adminUsername,from:adminFrom,to:adminTo,page:adminPage,limit:20}});
      if(active)setAdminData(response.data);
-    }catch(error){if(active)setAdminError(error.response?.data?.error||'Admin chat history load nahi hui.')}
+    }catch(error){if(active)setAdminError(getErrorMessage(error,'Admin chat history load nahi hui.'))}
    },220);
    return()=>{active=false;clearTimeout(timer)};
   }
@@ -1941,7 +1940,7 @@ function AIChat({open,onClose}){
    setHistoryItems(items=>[...items,...(response.data.items||[])]);
    setHistoryPage(next);
    setHistoryPages(response.data.pages||1);
-  }catch(error){setHistoryError(error.response?.data?.error||'More chat history load nahi hui.')}
+  }catch(error){setHistoryError(getErrorMessage(error,'More chat history load nahi hui.'))}
  };
 
  const loadMoreHistoryRows=async message=>{
@@ -2211,7 +2210,7 @@ function AppRoutes(){
   };
  },[user,location.pathname]);
  if(authLoading)return <RouteLoading fullScreen/>;
- if(authError)return <ErrorPage title="Cannot reach server" details={authError.message} onRetry={retryAuth}/>;
+ if(authError)return <ErrorPage title="Cannot reach server" details={authError} onRetry={retryAuth}/>;
  if(!user)return location.pathname==='/login'?<Login/>:<Navigate to="/login" replace state={{from:location}}/>;
  if(location.pathname==='/login')return <Navigate to="/dashboard" replace/>;
  return <Routes>
@@ -2255,7 +2254,7 @@ function AuthProvider({children}){
    setUser(restoredUser);
   }catch(error){
    setUser(null);
-   setAuthError(error.response?.status===401?null:error);
+   setAuthError(error.response?.status===401?null:getErrorMessage(error));
   }finally{setAuthLoading(false)}
  },[]);
  useEffect(()=>{

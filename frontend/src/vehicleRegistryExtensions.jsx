@@ -11,6 +11,7 @@ import './documentNotifications.css';
 import {DocumentField,DocumentUploadFields} from './VehicleDocumentUpload.jsx';
 import {normalizeVehicleRegistrationInput,validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR} from './vehicleRegistration.js';
 import {dateInputToIso,dateInputValue,documentStatus,formatDateDDMMMYYYY,getNotificationStyle,indiaTodayIso,isValidDateInput,normalizeDateInput,parseDateInput} from './documentStatus.js';
+import {getErrorMessage} from './errorHandling.js';
 
 const certificateTypes=[
  ['registration','Registration'],['insurance','Insurance'],['fitness','Fitness'],
@@ -25,7 +26,7 @@ function expiringCertificateTypes(row){
 }
 
 function showToast(text,type='success'){
- window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
+ window.dispatchEvent(new CustomEvent('toast',{detail:{text:type==='error'?getErrorMessage(text):text,type}}));
 }
 
 function DateInput({value,onChange,rangeError='',disabled=false}) {
@@ -530,6 +531,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
   const [historyEdit,setHistoryEdit]=useState({number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
   const [addSaving,setAddSaving]=useState(false);const [updateSaving,setUpdateSaving]=useState(false);
   const [addError,setAddError]=useState('');const [updateError,setUpdateError]=useState('');
+  const [addFieldError,setAddFieldError]=useState(null);const [updateFieldError,setUpdateFieldError]=useState(null);
   const addFormRef=useRef(null);const updateFormRef=useRef(null);
   const empty=()=>({vehicleNumber:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',taxReceiptNumber:'',...Object.fromEntries(certificateTypes.flatMap(([key])=>[
    [`${key}Number`,''],[`${key}ValidFrom`,''],[`${key}ValidTo`,'']
@@ -540,17 +542,17 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
   const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.edit===true);
   const isAdmin=Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
   const load=async()=>{const result=await loadRegistryItems('/document-registry/vehicle-documents','vehicle documents');if(result)setItems(result)};
-  const reportFormError=(setError,formRef,message,field)=>{
-   setError(message);showToast(message,'error');
+  const reportFormError=(setError,setFieldError,formRef,message,field)=>{
+   setError(message);setFieldError({field,message});showToast(message,'error');
    requestAnimationFrame(()=>formRef.current?.querySelector(`[data-document-field="${field}"]`)?.scrollIntoView({block:'center',behavior:'smooth'}));
   };
   const closeAdd=()=>{
    if(addSaving)return;
-   setAddOpen(false);setForm(empty());setAddError('');
+   setAddOpen(false);setForm(empty());setAddError('');setAddFieldError(null);
   };
   const closeUpdate=()=>{
    if(updateSaving)return;
-   setUpdateOpen(false);setUpdate(emptyUpdate());setUpdateError('');
+   setUpdateOpen(false);setUpdate(emptyUpdate());setUpdateError('');setUpdateFieldError(null);
   };
   useEffect(()=>{
    let active=true;
@@ -588,16 +590,16 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
   const saveAdd=async()=>{
    if(addSaving)return;
    const check=validateVehicleRegistration(form.vehicleNumber);
-   if(!check.valid){reportFormError(setAddError,addFormRef,VEHICLE_REGISTRATION_ERROR,'vehicleNumber');return;}
+   if(!check.valid){reportFormError(setAddError,setAddFieldError,addFormRef,VEHICLE_REGISTRATION_ERROR,'vehicleNumber');return;}
    const outOfOrder=certificateTypes.find(([key])=>dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]));
    if(outOfOrder){
-    reportFormError(setAddError,addFormRef,'Valid To must be after Valid From',`${outOfOrder[0]}ValidTo`);return;
+    reportFormError(setAddError,setAddFieldError,addFormRef,'Valid To must be after Valid From',`${outOfOrder[0]}ValidTo`);return;
    }
    const invalidDate=certificateTypes.find(([key])=>!validDateRangeInput(form[`${key}ValidFrom`],form[`${key}ValidTo`]));
    if(invalidDate){
     const [key]=invalidDate;
     const field=!parseDateInput(form[`${key}ValidFrom`])?`${key}ValidFrom`:`${key}ValidTo`;
-    reportFormError(setAddError,addFormRef,'Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.',field);return;
+    reportFormError(setAddError,setAddFieldError,addFormRef,'Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.',field);return;
    }
    const duplicate=findVehicleDocumentDuplicate(items,vehicleAddDuplicateChecks(form));
    if(duplicate){
@@ -608,15 +610,15 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
       ?duplicateCheck.value===form.statePermitNumber?'statePermitNumber':'nationalPermitNumber'
       :duplicateCheck?.field==='receiptNumber'?'taxReceiptNumber'
        :duplicateCheck?.field==='applicationNumber'?'taxNumber':'pucNumber';
-    reportFormError(setAddError,addFormRef,duplicate,duplicateField);return;
+    reportFormError(setAddError,setAddFieldError,addFormRef,duplicate,duplicateField);return;
    }
    const missingUpload=certificateTypes.find(([key])=>certificateSectionHasValues(form,key)&&!form.files[key]);
-   if(missingUpload){reportFormError(setAddError,addFormRef,`Please upload the ${missingUpload[1]} document for this section.`,`${missingUpload[0]}File`);return;}
+   if(missingUpload){reportFormError(setAddError,setAddFieldError,addFormRef,`Please upload the ${missingUpload[1]} document for this section.`,`${missingUpload[0]}File`);return;}
    if(!validPositiveWeights(form)){
     const field=weightRangeInvalid(form)||!validPositiveWeights({...form,ladenGvWeightKgs:''})?'ladenGvWeightKgs':'unladenWeightKgs';
-    reportFormError(setAddError,addFormRef,weightRangeInvalid(form)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.',field);return;
+    reportFormError(setAddError,setAddFieldError,addFormRef,weightRangeInvalid(form)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.',field);return;
    }
-   setAddError('');setAddSaving(true);
+   setAddError('');setAddFieldError(null);setAddSaving(true);
    try{
     const data=new FormData();data.append('vehicleNumber',check.normalized);data.append('chassisNumber',form.chassisNumber);data.append('engineNumber',form.engineNumber);
     data.append('fuelType',form.fuelType);data.append('unladenWeightKgs',form.unladenWeightKgs);data.append('ladenGvWeightKgs',form.ladenGvWeightKgs);
@@ -634,12 +636,12 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
     setAddOpen(false);setForm(empty());setAddError('');notifyRegistryUpdated();await load();
     showToast('Vehicle document saved successfully');
    }catch(e){
-    const message=e.response?.data?.error||e.message||'Save failed';
+    const message=getErrorMessage(e,'Save failed');
     setAddError(message);showToast(message,'error');
    }finally{setAddSaving(false);}
   };
   const openUpdate=row=>{
-   setRow(row);setUpdateError('');setUpdate({certificateType:'registration',number:row.registration?.number||'',receiptNumber:'',validFrom:dateInputValue(row.registration?.validFrom),validTo:dateInputValue(row.registration?.validTo),chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
+   setRow(row);setUpdateError('');setUpdateFieldError(null);setUpdate({certificateType:'registration',number:row.registration?.number||'',receiptNumber:'',validFrom:dateInputValue(row.registration?.validFrom),validTo:dateInputValue(row.registration?.validTo),chassisNumber:row.chassisNumber||'',engineNumber:row.engineNumber||'',fuelType:row.fuelType||'',unladenWeightKgs:row.unladenWeightKgs??'',ladenGvWeightKgs:row.ladenGvWeightKgs??'',file:null});setUpdateOpen(true);
   };
   const changeCertificateType=value=>{
    const cert=row?.[value];setUpdate({...update,certificateType:value,number:cert?.number||'',receiptNumber:value==='tax'?cert?.receiptNumber||'':'',validFrom:dateInputValue(cert?.validFrom),validTo:dateInputValue(cert?.validTo),chassisNumber:row?.chassisNumber||'',engineNumber:row?.engineNumber||'',file:null});
@@ -697,22 +699,22 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
   };
   const saveUpdate=async()=>{
    if(updateSaving)return;
-   if(dateRangeOrderInvalid(update.validFrom,update.validTo)){reportFormError(setUpdateError,updateFormRef,'Valid To must be after Valid From','validTo');return;}
+   if(dateRangeOrderInvalid(update.validFrom,update.validTo)){reportFormError(setUpdateError,setUpdateFieldError,updateFormRef,'Valid To must be after Valid From','validTo');return;}
    if(!validDateRangeInput(update.validFrom,update.validTo)){
     const field=!parseDateInput(update.validFrom)?'validFrom':'validTo';
-    reportFormError(setUpdateError,updateFormRef,'Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.',field);return;
+    reportFormError(setUpdateError,setUpdateFieldError,updateFormRef,'Enter valid dd-mmm-yyyy dates, with Valid To after Valid From.',field);return;
    }
    const duplicate=findVehicleDocumentDuplicate(items,vehicleUpdateDuplicateChecks(update),row?._id);
    if(duplicate){
     const duplicateCheck=vehicleUpdateDuplicateChecks(update).find(candidate=>findVehicleDocumentDuplicate(items,[candidate],row?._id));
-    reportFormError(setUpdateError,updateFormRef,duplicate,duplicateCheck?.field==='receiptNumber'?'receiptNumber':'number');return;
+    reportFormError(setUpdateError,setUpdateFieldError,updateFormRef,duplicate,duplicateCheck?.field==='receiptNumber'?'receiptNumber':'number');return;
    }
-   if(vehicleCertificateChanged(row,update)&&!update.file){reportFormError(setUpdateError,updateFormRef,'Please upload the document for this change.','documentFile');return;}
+   if(vehicleCertificateChanged(row,update)&&!update.file){reportFormError(setUpdateError,setUpdateFieldError,updateFormRef,'Please upload the document for this change.','documentFile');return;}
    if(!validPositiveWeights(update)){
     const field=weightRangeInvalid(update)||!validPositiveWeights({...update,ladenGvWeightKgs:''})?'ladenGvWeightKgs':'unladenWeightKgs';
-    reportFormError(setUpdateError,updateFormRef,weightRangeInvalid(update)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.',field);return;
+    reportFormError(setUpdateError,setUpdateFieldError,updateFormRef,weightRangeInvalid(update)?'Laden / GV Weight must be greater than Unladen Weight.':'Weights must be positive numbers.',field);return;
    }
-   setUpdateError('');setUpdateSaving(true);
+   setUpdateError('');setUpdateFieldError(null);setUpdateSaving(true);
    try{
     const data=new FormData();data.append('certificateType',update.certificateType);
     data.append('number',certificateNumberLabels[update.certificateType]===null
@@ -729,7 +731,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
     setUpdateOpen(false);setUpdate(emptyUpdate());setUpdateError('');notifyRegistryUpdated();await load();
     showToast('Vehicle document saved successfully');
    }catch(e){
-    const message=e.response?.data?.error||e.message||'Update failed';
+    const message=getErrorMessage(e,'Update failed');
     setUpdateError(message);showToast(message,'error');
    }finally{setUpdateSaving(false);}
   };
@@ -876,7 +878,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
    XLSX.writeFile(wb,`Vehicle_Doc_History_${formatDateDDMMMYYYY(indiaTodayIso())}.xls`,{bookType:'biff8'});
   };
   return <>
-   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm(empty());setAddError('');setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
+   <div className="page-head document-page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Documents</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>{setForm(empty());setAddError('');setAddFieldError(null);setAddOpen(true)}}><Plus/> Add Vehicle Document</AnimatedButton>}</div>
    <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search vehicle documents" value={search} onChange={e=>setSearch(e.target.value)} /></div><AnimatedButton variant="ghost" onClick={download} aria-label="Download Excel"><Download/> Download</AnimatedButton></div>
    <Table headers={['Vehicle / Chassis / Engine','Registration','Insurance','Fitness','State Permit','National Permit','Tax','PUC','Action']}
     rows={filtered.map(item=>{
@@ -894,7 +896,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
     {addError&&<div className="vehicle-document-form-error" role="alert">{addError}</div>}
     <fieldset className="vehicle-document-fieldset" disabled={addSaving}>
      <div className="form-grid vehicle-document-form-grid">
-      <label className="span-2" data-document-field="vehicleNumber">Vehicle Registration Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeValue(e)})} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/></label>
+      <label className="span-2" data-document-field="vehicleNumber">Vehicle Registration Number<input value={form.vehicleNumber} aria-invalid={addFieldError?.field==='vehicleNumber'} aria-describedby={addFieldError?.field==='vehicleNumber'?'vehicle-number-error':undefined} onChange={e=>{setForm({...form,vehicleNumber:normalizeValue(e)});if(addFieldError?.field==='vehicleNumber')setAddFieldError(null)}} onBlur={()=>warnDuplicate('vehicleNumber',form.vehicleNumber)}/>{addFieldError?.field==='vehicleNumber'&&<span id="vehicle-number-error" className="vehicle-document-validation-error" role="alert">{addFieldError.message}</span>}</label>
       <label>Fuel Type<select value={form.fuelType} onChange={e=>setForm({...form,fuelType:e.target.value})}><option value="">Select fuel type</option><option>Diesel</option><option>Petrol</option><option>CNG</option><option>Electric</option></select></label>
      </div>
     </fieldset>
@@ -903,7 +905,8 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
      const rangeError=dateRangeOrderInvalid(form[`${key}ValidFrom`],form[`${key}ValidTo`]);
      return <div className={`certificate-section certificate-section-${key}`} key={key}><h3>{label} Certificate</h3>
       <DocumentUploadFields file={form.files[key]} disabled={addSaving} fieldKey={`${key}File`}
-       onFileChange={file=>selectDocumentFile('add',key,file,setForm)}>
+       fieldError={addFieldError?.field===`${key}File`?addFieldError.message:''}
+       onFileChange={file=>{selectDocumentFile('add',key,file,setForm);if(file&&addFieldError?.field===`${key}File`)setAddFieldError(null)}}>
        <div className="form-grid vehicle-document-form-grid">
         {key==='registration'&&<>
          <DocumentField className="vehicle-document-chassis-field" label="Chassis Number">
@@ -941,13 +944,13 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
          }} onBlur={()=>warnDuplicate('receiptNumber',form.taxReceiptNumber)}/>
         </DocumentField>}
         <DocumentField className="vehicle-document-valid-from-field" fieldKey={`${key}ValidFrom`} label="Valid From">
-         <DateInput disabled={addSaving} value={form[`${key}ValidFrom`]} onChange={value=>{
-          setForm({...form,[`${key}ValidFrom`]:value});
+         <DateInput disabled={addSaving} value={form[`${key}ValidFrom`]} rangeError={addFieldError?.field===`${key}ValidFrom`?addFieldError.message:''} onChange={value=>{
+          setForm({...form,[`${key}ValidFrom`]:value});if(addFieldError?.field===`${key}ValidFrom`)setAddFieldError(null);
          }}/>
         </DocumentField>
         <DocumentField className="vehicle-document-valid-to-field" fieldKey={`${key}ValidTo`} label="Valid To">
-         <DateInput disabled={addSaving} value={form[`${key}ValidTo`]} rangeError={rangeError?'Valid To must be after Valid From':''}
-          onChange={value=>{setForm({...form,[`${key}ValidTo`]:value})}}/>
+         <DateInput disabled={addSaving} value={form[`${key}ValidTo`]} rangeError={rangeError?'Valid To must be after Valid From':addFieldError?.field===`${key}ValidTo`?addFieldError.message:''}
+          onChange={value=>{setForm({...form,[`${key}ValidTo`]:value});if(addFieldError?.field===`${key}ValidTo`)setAddFieldError(null)}}/>
         </DocumentField>
        </div>
        {key==='registration'&&weightRangeInvalid(form)&&<div className="vehicle-document-validation-error">Laden / GV Weight must be greater than Unladen Weight.</div>}
@@ -963,7 +966,8 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
     <p><b>Vehicle Number:</b> {row?.vehicleNumber}</p>
     <label className="vehicle-document-type-field">Certificate Type<select disabled={updateSaving} value={update.certificateType} onChange={event=>changeCertificateType(event.target.value)}>{certificateTypes.map(([key,label])=><option key={key} value={key}>{label}</option>)}</select></label>
     <DocumentUploadFields file={update.file} disabled={updateSaving} fieldKey="documentFile" className={`certificate-section-${updateSection}`}
-     onFileChange={file=>selectDocumentFile('update',updateSection,file,setUpdate)}>
+     fieldError={updateFieldError?.field==='documentFile'?updateFieldError.message:''}
+     onFileChange={file=>{selectDocumentFile('update',updateSection,file,setUpdate);if(file&&updateFieldError?.field==='documentFile')setUpdateFieldError(null)}}>
      <div className="form-grid vehicle-document-form-grid">
       {certificateNumberLabels[updateSection]&&<DocumentField className="vehicle-document-number-field" fieldKey="number" label={certificateNumberLabels[updateSection]}>
        <input value={update.number} onChange={event=>{
@@ -976,13 +980,13 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
        }} onBlur={()=>warnDuplicate('receiptNumber',update.receiptNumber,row?._id)}/>
       </DocumentField>}
       <DocumentField className="vehicle-document-valid-from-field" fieldKey="validFrom" label="Valid From">
-       <DateInput disabled={updateSaving} value={update.validFrom} onChange={value=>{
-        setUpdate({...update,validFrom:value});
+       <DateInput disabled={updateSaving} value={update.validFrom} rangeError={updateFieldError?.field==='validFrom'?updateFieldError.message:''} onChange={value=>{
+        setUpdate({...update,validFrom:value});if(updateFieldError?.field==='validFrom')setUpdateFieldError(null);
        }}/>
       </DocumentField>
       <DocumentField className="vehicle-document-valid-to-field" fieldKey="validTo" label="Valid To">
-       <DateInput disabled={updateSaving} value={update.validTo} rangeError={updateRangeError} onChange={value=>{
-        setUpdate({...update,validTo:value});
+       <DateInput disabled={updateSaving} value={update.validTo} rangeError={updateRangeError|| (updateFieldError?.field==='validTo'?updateFieldError.message:'')} onChange={value=>{
+        setUpdate({...update,validTo:value});if(updateFieldError?.field==='validTo')setUpdateFieldError(null);
        }}/>
       </DocumentField>
       {updateSection==='registration'&&<>
