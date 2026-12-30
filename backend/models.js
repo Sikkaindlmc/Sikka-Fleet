@@ -20,6 +20,7 @@ const permissionSchema = new mongoose.Schema({
 const userSchema=new mongoose.Schema({
  fullName:{type:String,required:true},username:{type:String,required:true,unique:true,trim:true,lowercase:true},
  passwordHash:{type:String,required:true,select:false},isAdmin:{type:Boolean,default:false},active:{type:Boolean,default:true},
+ notificationSettingsAccess:{type:Boolean,default:false},
  permissions:{type:permissionSchema,default:()=>({})},lastLogin:{type:Date},lastSeenAt:{type:Date},failedAttempts:{type:Number,default:0},lockedUntil:{type:Date}
 },{timestamps:true});
 
@@ -394,6 +395,54 @@ const notificationEventSchema=new mongoose.Schema({
 },{timestamps:true,collection:'notification_events'});
 notificationEventSchema.index({targetType:1,targetId:1,certificateType:1,createdAt:-1});
 
+const notificationRecipientSchema=new mongoose.Schema({
+ name:{type:String,required:true,trim:true},
+ type:{type:String,enum:['sms','email'],required:true,index:true},
+ value:{type:String,required:true,trim:true,index:true},
+ enabled:{type:Boolean,default:true,index:true}
+},{timestamps:true,collection:'notification_recipients'});
+notificationRecipientSchema.index(
+ {type:1,value:1},
+ {
+  unique:true,
+  name:'notificationRecipientsUniquePartial',
+  partialFilterExpression:{value:{$type:'string'}}
+ }
+);
+
+const notificationDeliverySchema=new mongoose.Schema({
+ channel:{type:String,enum:['sms','email'],required:true,index:true},
+ recipientId:{type:mongoose.Schema.Types.ObjectId,ref:'NotificationRecipient',default:null},
+ recipientName:{type:String,default:''},
+ recipientValue:{type:String,required:true,index:true},
+ kind:{type:String,enum:['Manual','Auto - Weekly','Auto - Same Day','Auto - Renewed'],required:true,index:true},
+ dateKey:{type:String,required:true,index:true},
+ scheduledDate:{type:String,default:''},
+ notificationType:{type:String,enum:['manual','weekly','same-day','renewed'],default:'manual'},
+ dedupeKey:{type:String,required:true,index:true},
+ documentKeys:[{type:String}],
+ status:{type:String,enum:['sent','failed'],required:true,index:true},
+ message:{type:String,default:''},
+ error:{type:String,default:''},
+ providerMessageId:{type:String,default:''},
+ smsCount:{type:Number,default:0},
+ sentAt:{type:Date,default:null},
+ createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User',default:null},
+ createdByName:{type:String,default:''}
+},{timestamps:true,collection:'notification_deliveries'});
+notificationDeliverySchema.index({dedupeKey:1,channel:1,recipientValue:1,status:1});
+notificationDeliverySchema.index({channel:1,status:1,createdAt:-1});
+
+const notificationSchedulerRunSchema=new mongoose.Schema({
+ eventKey:{type:String,required:true,unique:true,index:true},
+ kind:{type:String,enum:['Auto - Weekly','Auto - Same Day'],required:true,index:true},
+ scheduledDate:{type:String,required:true,index:true},
+ status:{type:String,enum:['running','completed','failed'],default:'running',index:true},
+ result:Object,
+ error:{type:String,default:''},
+ completedAt:{type:Date,default:null}
+},{timestamps:true,collection:'notification_scheduler_runs'});
+
 module.exports={
  User:mongoose.model('User',userSchema),Vehicle:mongoose.model('Vehicle',vehicleSchema),
  Plant:mongoose.model('Plant',plantSchema),VehicleLiveStatus:mongoose.model('VehicleLiveStatus',liveSchema),
@@ -417,5 +466,8 @@ module.exports={
  VehicleDocument:mongoose.model('VehicleDocument',vehicleDocumentSchema,'vehicle_documents'),
  DocumentVersion:mongoose.model('DocumentVersion',documentVersionSchema,'document_versions'),
  DriverRegister:mongoose.model('DriverRegister',driverRegisterSchema,'driver_register'),
- NotificationEvent:mongoose.model('NotificationEvent',notificationEventSchema,'notification_events')
+ NotificationEvent:mongoose.model('NotificationEvent',notificationEventSchema,'notification_events'),
+ NotificationRecipient:mongoose.model('NotificationRecipient',notificationRecipientSchema,'notification_recipients'),
+ NotificationDelivery:mongoose.model('NotificationDelivery',notificationDeliverySchema,'notification_deliveries'),
+ NotificationSchedulerRun:mongoose.model('NotificationSchedulerRun',notificationSchedulerRunSchema,'notification_scheduler_runs')
 };

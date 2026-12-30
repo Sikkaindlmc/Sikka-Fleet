@@ -58,7 +58,7 @@ const {waitUntil}=require('@vercel/functions');
 const path=require('path');
 const fs=require('fs');
 const M=require('./models');
-const {normalizePermissions,hasPermission}=require('./permissions');
+const {normalizePermissions,hasPermission,canAccessNotificationSettings}=require('./permissions');
 const createSchedulerRouter=require('./routes/schedulerRoutes');
 const reverseGeocoding=require('./services/reverseGeocodingService');
 const wheelseyeService=require('./services/wheelseyeService');
@@ -74,12 +74,15 @@ const {
 }=require('./services/gpsSyncOutcome');
 const fleetSnapshotService=require('./services/fleetSnapshotService');
 const sikkaAiService=require('./services/sikkaAiService');
+const liveHistoryService=require('./services/liveHistoryService');
 const {aiChatRequestValidators,getAiChatValidationError}=require('./services/aiChatValidation');
 const historyRetention=require('./jobs/historyRetention');
 const {backfillPlanActors}=require('./services/planActorBackfill');
 const {getActivePlanExpiryFilter,setPlanExpiryAfterPlantExit}=require('./services/planExpiry');
 const {getPlantRadiusMeters}=require('./services/plantGeofence');
 const createVehicleRegistryRouter=require('./routes/vehicleRegistryRoutes');
+const createNotificationRouter=require('./routes/notificationRoutes');
+const notificationService=require('./services/notificationService');
 const {
  GPS_SYNC_INTERVAL_MS,isGpsSchedulerSecretValid,getNextScheduledSyncAt,
  isLastSuccessfulSyncRecent,shouldSelfHealSync,isGpsSyncDelayed,
@@ -210,7 +213,39 @@ const cronSyncHandler=async(req,res)=>{
 app.get('/api/sync/cron',cronSyncHandler);
 app.use('/uploads',express.static(path.join(__dirname,'uploads')));
 app.use('/api/document-registry',createVehicleRegistryRouter({models:M,auth,permission,requireAdmin,audit}));
-
+app.get('/api/notification-settings/run-daily',async(req,res)=>{
+ const configuredSecret=String(process.env.CRON_SECRET||'');
+ if(configuredSecret.length<32)return res.status(401).json({error:'Unauthorized'});
+ const authorization=String(req.get('authorization')||'');
+ const secret=authorization.replace(/^Bearer\s+/i,'')||String(req.get('x-cron-secret')||'');
+ if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
+ try{
+  const dateKey=notificationService.indiaToday();
+  const sameDay=await notificationService.runSchedulerEvent(M,`same-day:${dateKey}`,'Auto - Same Day',dateKey,()=>notificationService.runSameDay(M));
+  const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(new Date())==='Monday';
+  const weekly=monday
+   ?await notificationService.runSchedulerEvent(M,`weekly:${dateKey}`,'Auto - Weekly',dateKey,()=>notificationService.runWeekly(M))
+   :{skipped:true,reason:'not Monday'};
+  res.json({sameDay,weekly});
+ }catch(error){
+  console.error('[notifications] Protected daily alert failed',error);
+  res.status(500).json({error:'Notification run failed'});
+ }
+});
+app.get('/api/notification-settings/run-daily/preview',async(req,res)=>{
+ const configuredSecret=String(process.env.CRON_SECRET||'');
+ if(configuredSecret.length<32)return res.status(401).json({error:'Unauthorized'});
+ const authorization=String(req.get('authorization')||'');
+ const secret=authorization.replace(/^Bearer\s+/i,'')||String(req.get('x-cron-secret')||'');
+ if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
+ const now=new Date();
+ const bellItems=await notificationService.collectBellNotifications(M,now);
+ const sameDay=bellItems.filter(item=>item.kind!=='extended'&&item.remaining===0);
+ const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(now)==='Monday';
+ const weekly=monday?bellItems.filter(item=>item.kind!=='extended'&&item.remaining!==0&&item.remaining<=30):[];
+ res.json({dryRun:true,sameDay,weekly,sameDayCount:sameDay.length,weeklyCount:weekly.length,scheduledDate:notificationService.indiaToday(now)});
+});
+app.use('/api/notification-settings',createNotificationRouter({models:M,auth,requireNotificationSettings,audit}));
 async function logCronSyncSkip(at,reason){
  try{
   await Promise.all([
@@ -453,11 +488,11 @@ function auth(req,res,next){
   const claims=jwt.verify(token,process.env.JWT_SECRET);
   Promise.all([
    M.Session.findOne({sessionId:claims.sid,revoked:false,expiresAt:{$gt:new Date()}}),
-   M.User.findById(claims.sub).select('fullName username active isAdmin permissions')
+   M.User.findById(claims.sub).select('fullName username active isAdmin permissions notificationSettingsAccess')
   ]).then(async ([session,user])=>{
    if(!session||!user||!user.active)return res.status(401).json({error:'Unauthorized'});
    const isAdmin=isAdminAccount(user);
-   req.user={...claims,fullName:user.fullName,username:user.username,isAdmin,perms:normalizePermissions(user.permissions,isAdmin)};
+   req.user={...claims,fullName:user.fullName,username:user.username,isAdmin,notificationSettingsAccess:user.notificationSettingsAccess===true,perms:normalizePermissions(user.permissions,isAdmin)};
    const userId=String(user._id);
    const now=Date.now();
    if(now-(lastSeenWrites.get(userId)||0)>=ACTIVITY_WRITE_INTERVAL_MS){
@@ -481,6 +516,10 @@ function permission(name,level='view'){return (req,res,next)=>{
 function requireAdmin(req,res,next){
  if(!isAdminAccount(req.user))return res.status(403).json({error:'Admin access required'});
  next();
+}
+function requireNotificationSettings(req,res,next){
+ if(canAccessNotificationSettings(req.user)||isAdminAccount(req.user))return next();
+ return res.status(403).json({error:'Notification Settings access required'});
 }
 
 function vehicleHasProvider(vehicle,provider){
@@ -583,6 +622,46 @@ async function seedAdmin(){
 }
 
 let initPromise=null;
+async function migrateNotificationRecipientIndexes(){
+ const collection=M.NotificationRecipient.collection;
+ const records=await M.NotificationRecipient.find({}).lean();
+ const normalized=new Map();
+ for(const record of records){
+  let value='';
+  if(record.type==='sms'){
+   let digits=String(record.value||'').replace(/\D/g,'');
+   if(digits.startsWith('91')&&digits.length===12)digits=digits.slice(2);
+   else if(digits.startsWith('0')&&digits.length===11)digits=digits.slice(1);
+   if(/^[6-9]\d{9}$/.test(digits))value=`+91${digits}`;
+  }else if(record.type==='email'){
+   value=String(record.value||'').replace(/\s/g,'').toLowerCase();
+  }
+  if(!value)continue;
+  const key=`${record.type}:${value}`;
+  if(!normalized.has(key))normalized.set(key,[]);
+  normalized.get(key).push({record,value});
+ }
+ const duplicateGroups=[...normalized.values()].filter(rows=>rows.length>1);
+ if(!duplicateGroups.length){
+  for(const rows of normalized.values()){
+   for(const row of rows){
+    if(String(row.record.value)!==row.value){
+     await M.NotificationRecipient.updateOne({_id:row.record._id},{$set:{value:row.value}});
+    }
+   }
+  }
+ }
+ await M.NotificationRecipient.createIndexes();
+ const indexes=await collection.indexes();
+ const oldIndex=indexes.find(index=>index.name==='type_1_value_1'&&!index.partialFilterExpression);
+ if(oldIndex&&!duplicateGroups.length){
+  await collection.dropIndex('type_1_value_1');
+  console.info('[notifications] Replaced recipient compound index with partial unique index');
+ }
+ if(duplicateGroups.length){
+  console.warn(`[notifications] ${duplicateGroups.length} duplicate recipient group(s) found; saved records were not deleted`);
+ }
+}
 async function ensureInitialized(){
  if(mongoose.connection.readyState===1)return;
  if(!initPromise){
@@ -594,7 +673,13 @@ async function ensureInitialized(){
    }
    await mongoose.connect(mongoUri,{dbName:process.env.MONGODB_DB_NAME});
    console.log('MongoDB Atlas connected successfully');
+   await migrateNotificationRecipientIndexes().catch(error=>{
+    console.error('[notifications] Recipient index migration failed',error.message);
+   });
    await M.SikkaAiChat.createIndexes().catch(()=>{});
+   await M.NotificationDelivery.createIndexes().catch(()=>{});
+   await M.NotificationRecipient.createIndexes().catch(()=>{});
+   await M.NotificationSchedulerRun.createIndexes().catch(()=>{});
    await M.GpsSyncLock.createIndexes().catch(()=>{});
    await M.CronSyncLog.createIndexes();
    await M.SyncStatus.createIndexes();
@@ -1666,7 +1751,7 @@ app.post('/api/auth/login',loginLimiter,[body('username').trim().notEmpty(),body
  res.cookie('refreshToken',signRefresh(user,sessionId),{...cookieOpts(),maxAge:30*24*60*60*1000});
  await audit('login',user.username,{},req);
  const isAdmin=isAdminAccount(user);
- res.json({user:{fullName:user.fullName,username:user.username,isAdmin,permissions:normalizePermissions(user.permissions,isAdmin)}});
+ res.json({user:{fullName:user.fullName,username:user.username,isAdmin,notificationSettingsAccess:isAdmin||user.notificationSettingsAccess===true,permissions:normalizePermissions(user.permissions,isAdmin)}});
 });
 app.post('/api/auth/logout',auth,async(req,res)=>{
  await M.Session.updateOne({sessionId:req.user.sid},{$set:{revoked:true}});
@@ -1689,7 +1774,7 @@ app.get('/api/auth/me',auth,async(req,res)=>{
  const u=await M.User.findById(req.user.sub);
  if(!u||!u.active)return res.status(401).json({error:'Unauthorized'});
  const isAdmin=isAdminAccount(u);
- res.json({user:{fullName:u.fullName,username:u.username,isAdmin,permissions:normalizePermissions(u.permissions,isAdmin)}});
+ res.json({user:{fullName:u.fullName,username:u.username,isAdmin,notificationSettingsAccess:isAdmin||u.notificationSettingsAccess===true,permissions:normalizePermissions(u.permissions,isAdmin)}});
 });
 
 app.get('/api/dashboard',auth,permission('Dashboard','view'),async(req,res)=>{
@@ -2125,6 +2210,23 @@ async function fetchFleetxHistory(vehicle,vehicleNumber,vehicleId,from,to){
  return records;
 }
 
+app.get('/api/live-history',auth,permission('GPS Track','view'),async(req,res)=>{
+ const parseIstDate=value=>{
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(String(value||'')))return null;
+  const date=new Date(`${value}T00:00:00+05:30`);
+  return Number.isFinite(date.getTime())?date:null;
+ };
+ const from=parseIstDate(req.query.from);
+ const to=parseIstDate(req.query.to);
+ if(!from||!to||from>to||to>Date.now())return res.status(400).json({error:'Select a valid date range'});
+ try{
+  const result=await liveHistoryService.buildLiveHistory(M,from,to,new Date());
+  res.json(result);
+ }catch(error){
+  console.error('[live-history] report generation failed',error);
+  res.status(500).json({error:'Live History report could not be generated'});
+ }
+});
 app.get('/api/history/search',auth,permission('GPS Track','view'),async(req,res)=>{
  const vehicleNumber=normalizeNumber(req.query.vehicleNumber);
  const provider=String(req.query.provider||'');
@@ -2235,7 +2337,7 @@ app.get('/api/plans/:vehicle',auth,permission('Dashboard','view'),async(req,res)
 
 app.get('/api/users',auth,permission('Users','view'),async(req,res)=>{
  const users=await M.User.find().sort({fullName:1}).select('-passwordHash');
- res.json(users.map(user=>({...user.toObject(),isAdmin:isAdminAccount(user),permissions:normalizePermissions(user.permissions,isAdminAccount(user))})));
+ res.json(users.map(user=>({...user.toObject(),isAdmin:isAdminAccount(user),notificationSettingsAccess:isAdminAccount(user)||user.notificationSettingsAccess===true,permissions:normalizePermissions(user.permissions,isAdminAccount(user))})));
 });
 const cctvErrorResponse=(res,error)=>{
  const status=Number(error?.statusCode)||500;
@@ -2274,6 +2376,8 @@ app.post('/api/users',auth,permission('Users','edit'),[body('fullName').trim().n
 app.put('/api/users/:id',auth,permission('Users','edit'),async(req,res)=>{
  const u=await M.User.findById(req.params.id);if(!u)return res.status(404).json({error:'User not found'});
  const changesPermissions=Object.prototype.hasOwnProperty.call(req.body,'permissions');
+ const changesNotificationAccess=Object.prototype.hasOwnProperty.call(req.body,'notificationSettingsAccess');
+ if(changesNotificationAccess&&!isAdminAccount(req.user))return res.status(403).json({error:'Only administrators can change Notification Settings access'});
  if(changesPermissions&&(typeof req.body.permissions!=='object'||req.body.permissions===null||Array.isArray(req.body.permissions)))return res.status(400).json({error:'Invalid permissions'});
  if(changesPermissions&&String(u._id)===String(req.user.sub))return res.status(403).json({error:'You cannot change your own permissions'});
  const targetIsAdmin=isAdminAccount(u);
@@ -2282,10 +2386,11 @@ app.put('/api/users/:id',auth,permission('Users','edit'),async(req,res)=>{
  if(String(u._id)===String(req.user.sub)&&req.body.active===false)return res.status(400).json({error:'You cannot deactivate your own account'});
  if(req.body.fullName)u.fullName=req.body.fullName;
  if(changesPermissions)u.permissions=normalizePermissions(req.body.permissions);
+ if(changesNotificationAccess&&!isAdminAccount(u))u.notificationSettingsAccess=req.body.notificationSettingsAccess===true;
  if(typeof req.body.active==='boolean'&&!u.isAdmin)u.active=req.body.active;
  if(req.body.password&&req.body.password.length>=8)u.passwordHash=await bcrypt.hash(req.body.password,12);
  await u.save();await audit('edit_user',req.user.sub,{username:u.username},req);
- res.json({...u.toObject(),isAdmin:isAdminAccount(u),permissions:normalizePermissions(u.permissions,isAdminAccount(u))});
+ res.json({...u.toObject(),isAdmin:isAdminAccount(u),notificationSettingsAccess:isAdminAccount(u)||u.notificationSettingsAccess===true,permissions:normalizePermissions(u.permissions,isAdminAccount(u))});
 });
 app.delete('/api/users/:id',auth,permission('Users','edit'),async(req,res)=>{
  const u=await M.User.findById(req.params.id);
@@ -2565,6 +2670,16 @@ function startDailyJobs(){
   }catch(error){console.error('Sikka AI daily chat cleanup failed:',error)}
  },{timezone:'Asia/Kolkata'});
  cron.schedule('0 2 * * *',()=>historyRetention.cleanupHistory(M),{timezone:'Asia/Kolkata'});
+ cron.schedule('0 9 * * *',async()=>{
+  try{
+   const dateKey=notificationService.indiaToday();
+   await notificationService.runSchedulerEvent(M,`same-day:${dateKey}`,'Auto - Same Day',dateKey,()=>notificationService.runSameDay(M));
+   const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(new Date())==='Monday';
+   if(monday)await notificationService.runSchedulerEvent(M,`weekly:${dateKey}`,'Auto - Weekly',dateKey,()=>notificationService.runWeekly(M));
+  }catch(error){
+   console.error('[notifications] 9 AM IST backend scheduler failed',error);
+  }
+ },{timezone:'Asia/Kolkata'});
 }
 
 function startLocalGpsScheduler(){

@@ -222,6 +222,7 @@ async function getOperationalSnapshot(models,now=new Date(),{includeMetadata=tru
   return {
    vehicleId:String(vehicle._id||''),vehicleNumber:vehicle.vehicleNumber,
    leftPlant:lastStay?.plant?.name||'Not recorded',
+    plantOutDateTime:lastStay?.exitTime||null,
    location:data?readableAddress(data):'No GPS data',
    addressIsCurrent:Boolean(data?.addressIsCurrent),
    street:data?.street||'',galiNumber:data?.galiNumber||'',road:data?.road||'',

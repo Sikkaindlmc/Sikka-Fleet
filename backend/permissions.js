@@ -43,4 +43,8 @@ function hasPermission(permissions,name,level='view',isAdmin=false){
  return permissions?.[key]?.[level]===true;
 }
 
-module.exports={PERMISSION_PAGES,normalizePermissions,hasPermission};
+function canAccessNotificationSettings(user){
+ return Boolean(user?.isAdmin||user?.notificationSettingsAccess===true);
+}
+
+module.exports={PERMISSION_PAGES,normalizePermissions,hasPermission,canAccessNotificationSettings};

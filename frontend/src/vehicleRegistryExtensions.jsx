@@ -396,7 +396,7 @@ function notificationMessage(item){
  return `${subject} is expiring on ${date}. Remaining: ${remaining} ${remaining===1?'day':'days'}.`;
 }
 
-export function NotificationBell({AnimatedButton,locationKey,hasVehicleRegistryView}){
+export function NotificationBell({isAdmin=false,AnimatedButton,locationKey,hasVehicleRegistryView}){
  const [open,setOpen]=useState(false);const [items,setItems]=useState([]);
  const request=useRef(null);
  const notificationRequest=useRef(0);
@@ -468,9 +468,9 @@ export function NotificationBell({AnimatedButton,locationKey,hasVehicleRegistryV
     return Number(a.remaining)-Number(b.remaining);
    });
  const groups=[
-   {label:'Expired / Today',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)<=0)},
    {label:'Within 15 days',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)>=1&&Number(item.remaining)<=15)},
    {label:'16 to 30 days',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)>=16&&Number(item.remaining)<=30)},
+   {label:'Expired / Today',items:notifications.filter(item=>item.kind!=='extended'&&Number(item.remaining)<=0)},
    {label:'Validity extended',items:notifications.filter(item=>item.kind==='extended')}
  ].filter(group=>group.items.length);
  const openVehicleDocument=item=>{
@@ -479,17 +479,43 @@ export function NotificationBell({AnimatedButton,locationKey,hasVehicleRegistryV
    notificationRequest.current+=1;
    navigate(`/vehicles?tab=documents&vehicle=${encodeURIComponent(item.targetName)}&notification=${notificationRequest.current}`);
  };
+ const sendOne=async item=>{
+  if(!isAdmin)return;
+  try{
+   const preview=await axios.get('/notification-settings/sms-preview');
+   const numbers=preview.data?.numbers||0;
+   if(!window.confirm(`Send this SMS to ${numbers} active number${numbers===1?'':'s'}?\nEstimated SMS: ${numbers?1:0}`))return;
+   const response=await axios.post('/notification-settings/send-sms',{
+    confirm:true,targetType:item.targetType,targetId:item.targetId,certificateType:item.certificateType
+   });
+   showToast(`SMS result: ${response.data?.sent||0} sent, ${response.data?.failed||0} failed`);
+  }catch(error){
+   showToast(error.response?.data?.error||'SMS send failed','error');
+  }
+ };
+ const sendAll=async()=>{
+  if(!isAdmin)return;
+  try{
+   const preview=await axios.get('/notification-settings/sms-preview');
+   const data=preview.data||{};
+   if(!window.confirm(`Send to ${data.numbers||0} active SMS numbers?\nEstimated SMS: ${data.sms||0}`))return;
+   const response=await axios.post('/notification-settings/send-all-sms',{confirm:true});
+   showToast(`SMS result: ${response.data?.sent||0} sent, ${response.data?.failed||0} failed`);
+  }catch(error){
+   showToast(error.response?.data?.error||'Send All SMS failed','error');
+  }
+ };
  return <>
    <div ref={bellRef} className="notification-bell-anchor">
     <AnimatedButton variant="ghost" className="notification-bell" aria-label="Document expiry notifications" aria-expanded={open} aria-controls="document-notifications-panel" onClick={()=>setOpen(value=>!value)}>
-     <Bell size={18}/>{notifications.length>0&&<span className="notification-count">{notifications.length}</span>}
+     <Bell size={18}/>{notifications.length>0&&<span className="notification-count">{notifications.length>9?'9+':notifications.length}</span>}
     </AnimatedButton>
    </div>
    {open&&createPortal(
     <section ref={panelRef} id="document-notifications-panel" className="notification-panel" role="dialog" aria-label="Document Notifications"
      style={{top:position.top,right:position.right,left:position.left,'--notification-arrow-right':`${position.arrowRight}px`}}>
      <header className="notification-panel-header"><h2>Document Notifications <span>{notifications.length}</span></h2>
-      <button type="button" className="notification-panel-close" aria-label="Close notifications" onClick={close}><X size={18}/></button>
+      <div className="notification-panel-actions">{isAdmin&&notifications.length>0&&<button type="button" className="notification-send-all" onClick={sendAll}>Send All SMS</button>}<button type="button" className="notification-panel-close" aria-label="Close notifications" onClick={close}><X size={18}/></button></div>
      </header>
      <div className="notification-panel-body">
       {!hasVehicleRegistryView?<p className="notification-empty">You do not have permission to view document notifications.</p>
@@ -500,15 +526,18 @@ export function NotificationBell({AnimatedButton,locationKey,hasVehicleRegistryV
          const style=getNotificationStyle(Number(item.remaining));
          const expired=!extended&&Number(item.remaining)<0;
          const MessageTag=item.targetType==='vehicle'?'button':'div';
-         return <MessageTag key={`${item.targetType}-${item.targetId}-${item.certificateType}-${item.kind}-${index}`}
-          type={item.targetType==='vehicle'?'button':undefined}
-          className={`notification-item ${extended?'extended':'notification-color'}${expired?' is-expired':''}`}
-          style={extended?undefined:style.style}
-          onClick={item.targetType==='vehicle'?()=>openVehicleDocument(item):undefined}>
-          <span className="notification-dot" aria-hidden="true"/>
-          <span className="notification-message">{item.displayMessage}</span>
-          {expired&&<span className="notification-expired-badge">EXPIRED</span>}
-         </MessageTag>;
+         return <div className="notification-row" key={`${item.targetType}-${item.targetId}-${item.certificateType}-${item.kind}-${index}`}>
+          <MessageTag
+           type={item.targetType==='vehicle'?'button':undefined}
+           className={`notification-item ${extended?'extended':'notification-color'}${expired?' is-expired':''}`}
+           style={extended?undefined:style.style}
+           onClick={item.targetType==='vehicle'?()=>openVehicleDocument(item):undefined}>
+           <span className="notification-dot" aria-hidden="true"/>
+           <span className="notification-message">{item.displayMessage}</span>
+           {expired&&<span className="notification-expired-badge">EXPIRED</span>}
+          </MessageTag>
+          {isAdmin&&!extended&&Number(item.remaining)>=0&&Number(item.remaining)<=30&&<button type="button" className="notification-send-one" onClick={()=>sendOne(item)}>Send SMS</button>}
+         </div>;
         })}
        </section>)
        :<p className="notification-empty">No document is expiring in the next 30 days.</p>}

@@ -1,6 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {normalizePermissions,hasPermission}=require('../permissions');
+const {normalizePermissions,hasPermission,canAccessNotificationSettings}=require('../permissions');
 
 test('converts legacy levels and always grants Dashboard view',()=>{
  const permissions=normalizePermissions({
@@ -50,4 +50,10 @@ test('administrators receive every permission level',()=>{
   assert.equal(hasPermission(permissions,key,'view',true),true);
   assert.equal(hasPermission(permissions,key,'edit',true),key!=='sikkaAi');
  }
+});
+
+test('notification settings access is OFF by default and always ON for admins',()=>{
+ assert.equal(canAccessNotificationSettings({isAdmin:false,notificationSettingsAccess:false}),false);
+ assert.equal(canAccessNotificationSettings({isAdmin:false,notificationSettingsAccess:true}),true);
+ assert.equal(canAccessNotificationSettings({isAdmin:true,notificationSettingsAccess:false}),true);
 });

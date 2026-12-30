@@ -4,6 +4,7 @@ const path = require('path');
 const fs = require('fs');
 const {validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR}=require('../services/vehicleRegistration');
 const {parseRegistryDate,parseRegistryDatePair,sameRegistryDate}=require('../services/vehicleRegistryDate');
+const notificationService=require('../services/notificationService');
 
 function documentFileFilter(_req,file,cb) {
  if (['application/pdf','image/jpeg','image/png'].includes(file.mimetype)) cb(null,true);
@@ -291,11 +292,20 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   }
   const oldRemaining=indiaRemaining(oldValidTo);
   const newRemaining=indiaRemaining(fields.validTo);
-  if ((oldRemaining!==null&&(oldRemaining<=30||oldRemaining<0)) && newRemaining!==null && newRemaining>30) {
+  if (oldValidTo&&fields.validTo&&new Date(fields.validTo).getTime()>new Date(oldValidTo).getTime()) {
    await models.NotificationEvent.create({
     kind:'extended',targetType:'vehicle',targetId:document._id,targetName:document.vehicleNumber,
     certificateType:field,message:`Vehicle ${document.vehicleNumber} - ${CERTIFICATE_FIELDS[field]} validity extended by ${req.user.fullName}.`,
     extendedBy:req.user.sub,extendedByName:req.user.fullName,seenBy:[]
+   });
+   await notificationService.sendRenewed(models,{
+    documentKey:`vehicle:${document._id}:${field}:${String(fields.validTo)}`,
+    targetType:'vehicle',targetName:document.vehicleNumber,
+    documentType:CERTIFICATE_FIELDS[field],validTo:fields.validTo,
+    remaining:newRemaining,status:'RENEWED',oldValidTo,
+    updatedByName:req.user.fullName
+   },'renewed',{id:req.user.sub,name:req.user.fullName}).catch(error=>{
+    console.error('[notifications] Renewed vehicle alert failed',error);
    });
   }
   await audit('update_vehicle_document',req.user.sub,{vehicleNumber:document.vehicleNumber,certificateType:field},req);
@@ -388,7 +398,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
    await models.DriverRegister.updateOne({_id:driver._id},{$set:{[`${field}.latestVersion`]:version._id}});
   }
   const oldRemaining=indiaRemaining(oldValidTo),newRemaining=indiaRemaining(fields.validTo);
-  if ((oldRemaining!==null&&(oldRemaining<=30||oldRemaining<0))&&newRemaining!==null&&newRemaining>30) {
+  if (oldValidTo&&fields.validTo&&new Date(fields.validTo).getTime()>new Date(oldValidTo).getTime()) {
    await models.NotificationEvent.create({
     kind:'extended',targetType:'driver',targetId:driver._id,targetName:driver.fullName,
     licenceType,certificateType:field,
@@ -467,45 +477,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
  });
 
  router.get('/notifications',auth,viewVehicle,async(req,res)=>{
-  const now=new Date();
-  const items=[];
-  const vehicles=await models.VehicleDocument.find({}).lean();
-  for (const vehicle of vehicles) for (const [field,label] of Object.entries(CERTIFICATE_FIELDS)) {
-   const remaining=indiaRemaining(vehicle[field]?.validTo);
-   if (remaining===null) continue;
-   if (remaining>=-15&&remaining<0) {
-    items.push({kind:'expired',targetType:'vehicle',targetId:vehicle._id,targetName:vehicle.vehicleNumber,
-     certificateType:field,message:`Vehicle ${vehicle.vehicleNumber} - ${label} is expired on ${dateLabel(vehicle[field].validTo)}.`,
-     remaining,expired:true});
-   } else if (remaining>=0&&remaining<=30) {
-    items.push({kind:'expiring',targetType:'vehicle',targetId:vehicle._id,targetName:vehicle.vehicleNumber,
-     certificateType:field,message:`Vehicle ${vehicle.vehicleNumber} - ${label} is expiring on ${dateLabel(vehicle[field].validTo)}. Remaining: ${remaining} days.`,
-     remaining,expiring:true});
-   }
-  }
-  const drivers=await models.DriverRegister.find({}).lean();
-  for (const driver of drivers) for (const [field,licenceType] of [['transport','Transport'],['nonTransport','Non-Transport']]) {
-   const remaining=indiaRemaining(driver[field]?.validTo);
-   if (remaining===null) continue;
-   if (remaining>=-15&&remaining<0) {
-    items.push({kind:'expired',targetType:'driver',targetId:driver._id,targetName:driver.fullName,
-     certificateType:field,licenceType,message:`Driver ${driver.fullName} - ${licenceType} Licence is expired on ${dateLabel(driver[field].validTo)}.`,
-     remaining,expired:true});
-   } else if (remaining>=0&&remaining<=30) {
-    items.push({kind:'expiring',targetType:'driver',targetId:driver._id,targetName:driver.fullName,
-     certificateType:field,licenceType,message:`Driver ${driver.fullName} - ${licenceType} Licence is expiring on ${dateLabel(driver[field].validTo)}. Remaining: ${remaining} days.`,
-     remaining,expiring:true});
-   }
-  }
-  const extended=await models.NotificationEvent.find({kind:'extended',seenBy:{$ne:req.user.sub}}).sort({createdAt:-1}).lean();
-  for (const event of extended) items.push({...event,kind:'extended',remaining:999});
-  items.sort((a,b)=>{
-   if (a.kind==='extended'&&b.kind==='extended') return 0;
-   if (a.kind==='extended') return 1;
-   if (b.kind==='extended') return -1;
-   if (a.expired!==b.expired) return a.expired?-1:1;
-   return a.remaining-b.remaining;
-  });
+  const items=await notificationService.collectBellNotifications(models,new Date(),req.user.sub);
   res.json({items});
  });
 
