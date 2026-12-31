@@ -65,7 +65,12 @@ function locationName(record) {
 
 function formatDuration(milliseconds) {
  const minutes=Math.max(0,Math.floor(milliseconds/60000));
- return `${String(Math.floor(minutes/60)).padStart(2,'0')}:${String(minutes%60).padStart(2,'0')}`;
+ return formatMinutes(minutes);
+}
+
+function formatMinutes(minutes) {
+ const whole=Math.max(0,Math.round(minutes));
+ return `${String(Math.floor(whole/60)).padStart(2,'0')}:${String(whole%60).padStart(2,'0')}`;
 }
 
 function overlapMs(start,end,dayStart,dayEnd) {
@@ -86,12 +91,79 @@ function statusAt(record,plants,stays,atMs) {
 }
 
 function addAllocation(plantTotals,outsideLocations,milliseconds,status) {
- if(milliseconds<=0||!status)return;
+ if(milliseconds<=0||!status)return 0;
  if(status.kind==='plant'){
   plantTotals.set(status.name,(plantTotals.get(status.name)||0)+milliseconds);
- }else if(status.location){
+  return 0;
+ }
+ if(status.location){
   outsideLocations.set(status.location,(outsideLocations.get(status.location)||0)+milliseconds);
  }
+ return milliseconds;
+}
+
+function allocateInterval(plantTotals,outsideLocations,start,end,s1,s2,dayStartMs,dayEndMs) {
+ const totalMs=overlapMs(start,end,dayStartMs,dayEndMs);
+ if(totalMs<=0)return 0;
+ const isGap=end-start>GPS_SYNC_INTERVAL_MS*2;
+ if(!isGap){
+  return addAllocation(plantTotals,outsideLocations,totalMs,s1);
+ }
+ if(s1.kind==='plant'&&s2.kind==='plant'){
+  if(s1.name===s2.name){
+   return addAllocation(plantTotals,outsideLocations,totalMs,s1);
+  }
+  const mid=start+(end-start)/2;
+  addAllocation(plantTotals,outsideLocations,overlapMs(start,mid,dayStartMs,dayEndMs),s1);
+  addAllocation(plantTotals,outsideLocations,overlapMs(mid,end,dayStartMs,dayEndMs),s2);
+  return 0;
+ }
+ if(s1.kind==='outside'&&s2.kind==='outside'){
+  if(s1.location===s2.location){
+   return addAllocation(plantTotals,outsideLocations,totalMs,s1);
+  }
+  const mid=start+(end-start)/2;
+  addAllocation(plantTotals,outsideLocations,overlapMs(start,mid,dayStartMs,dayEndMs),s1);
+  addAllocation(plantTotals,outsideLocations,overlapMs(mid,end,dayStartMs,dayEndMs),s2);
+  return totalMs;
+ }
+ const mid=start+(end-start)/2;
+ let outMs=0;
+ outMs+=addAllocation(plantTotals,outsideLocations,overlapMs(start,mid,dayStartMs,dayEndMs),s1);
+ outMs+=addAllocation(plantTotals,outsideLocations,overlapMs(mid,end,dayStartMs,dayEndMs),s2);
+ return outMs;
+}
+
+function balanceDayMinutes(plantTotals,outsideMs,elapsedMs) {
+ const targetMinutes=Math.max(0,Math.floor(elapsedMs/60000));
+ const buckets=[];
+ for(const [name,ms] of plantTotals.entries()){
+  const exact=ms/60000;
+  const floored=Math.floor(exact);
+  buckets.push({type:'plant',name,floored,remainder:exact-floored});
+ }
+ const outExact=outsideMs/60000;
+ const outFloored=Math.floor(outExact);
+ buckets.push({type:'outside',name:'__outside__',floored:outFloored,remainder:outExact-outFloored});
+
+ const sumFloored=buckets.reduce((sum,b)=>sum+b.floored,0);
+ let deficit=targetMinutes-sumFloored;
+ if(deficit>0){
+  const ranked=[...buckets].sort((a,b)=>b.remainder-a.remainder);
+  for(let i=0;i<deficit&&i<ranked.length;i++){
+   ranked[i].floored+=1;
+  }
+ }
+ const balancedPlants=[];
+ let balancedOutside=0;
+ for(const bucket of buckets){
+  if(bucket.type==='outside'){
+   balancedOutside=bucket.floored;
+  }else if(bucket.floored>0){
+   balancedPlants.push([bucket.name,bucket.floored]);
+  }
+ }
+ return {balancedPlants,balancedOutside};
 }
 
 async function buildLiveHistory(models,fromDate,toDate,now=new Date()) {
@@ -115,14 +187,15 @@ async function buildLiveHistory(models,fromDate,toDate,now=new Date()) {
 
  const rangeEnd=addIstDays(toStart,1);
  const queryStart=fromStart.getTime()>nowMs?fromStart:new Date(fromStart.getTime()-24*60*60*1000);
+ const queryEnd=addIstDays(toStart,2);
  const [history,stays]=await Promise.all([
   models.VehicleLocationHistory.find({
-   gpsTime:{$gte:queryStart,$lte:rangeEnd},
+   gpsTime:{$gte:queryStart,$lte:queryEnd},
    $or:[{vehicleNumber:{$in:matchers}},{vehicle:{$in:matchers}}]
   }).sort({gpsTime:1}).lean(),
   models.VehiclePlantStay.find({
    normalizedVehicleNumber:{$in:vehicleNumbers},
-   entryTime:{$lt:rangeEnd},
+   entryTime:{$lt:queryEnd},
    $or:[{exitTime:null},{exitTime:{$gt:queryStart}}]
   }).populate('plant').lean()
  ]);
@@ -149,52 +222,65 @@ async function buildLiveHistory(models,fromDate,toDate,now=new Date()) {
   const elapsedMs=dayEnd>dayStart?dayEnd-dayStart:0;
   for(const vehicle of activeVehicles){
    const number=vehicle.vehicleNumber;
-   const plantTotals=new Map();
    const vehicleStays=(staysByVehicle.get(number)||[]).filter(Boolean);
-   for(const stay of vehicleStays){
-    const entry=new Date(stay.entryTime).getTime();
-    const exit=stay.exitTime?new Date(stay.exitTime).getTime():dayEnd.getTime();
-    const milliseconds=overlapMs(entry,exit,dayStart.getTime(),dayEnd.getTime());
-    if(milliseconds<=0)continue;
-    const plantName=stay.plant?.name||'Unknown Plant';
-    plantTotals.set(plantName,(plantTotals.get(plantName)||0)+milliseconds);
+   const validRecords=(historyByVehicle.get(number)||[])
+    .map(record=>({...record,gpsTime:new Date(record.gpsTime)}))
+    .filter(record=>Number.isFinite(record.gpsTime.getTime())&&record.stale!==true&&reverseGeocoding.validCoordinates(record.lat,record.lng))
+    .sort((a,b)=>a.gpsTime-b.gpsTime)
+    .map(record=>{
+     const time=record.gpsTime.getTime();
+     return {time,status:statusAt(record,plants,vehicleStays,time)};
+    });
+
+   const dayStartMs=dayStart.getTime();
+   const dayEndMs=dayEnd.getTime();
+   const naturalEndMs=naturalEnd.getTime();
+   const hasSignalOnDay=validRecords.some(record=>record.time>=dayStartMs&&record.time<naturalEndMs&&record.time<=dayEndMs);
+
+   if(!hasSignalOnDay){
+    rows.push({
+     date:formatDay(dayNumber),
+     vehicleNumber:number,
+     plantStayHour:'',
+     outsideStayHour:'',
+     outsideLocation1:'',
+     outsideLocation2:'',
+     gpsSignalLoss:elapsedMs>0?formatDuration(elapsedMs):''
+    });
+    continue;
    }
+
+   const plantTotals=new Map();
    const outsideLocations=new Map();
    let outsideMs=0;
-   const records=(historyByVehicle.get(number)||[])
-    .map(record=>({...record,gpsTime:new Date(record.gpsTime)}))
-    .filter(record=>Number.isFinite(record.gpsTime.getTime()))
-    .sort((a,b)=>a.gpsTime-b.gpsTime);
-   for(let index=0;index<records.length-1;index++){
-    const current=records[index],next=records[index+1];
-    const start=current.gpsTime.getTime(),end=next.gpsTime.getTime();
-    const clippedStart=Math.max(start,dayStart.getTime()),clippedEnd=Math.min(end,dayEnd.getTime());
-    if(clippedEnd<=clippedStart||clippedStart>=naturalEnd.getTime()||clippedEnd<=dayStart.getTime())continue;
-    if(end-start>GPS_SYNC_INTERVAL_MS*2)continue;
-    if(current.stale===true||!reverseGeocoding.validCoordinates(current.lat,current.lng))continue;
-    if(nearestPlant(current,plants))continue;
-    const insidePlant=vehicleStays.some(stay=>{
-     const entry=new Date(stay.entryTime).getTime();
-     const exit=stay.exitTime?new Date(stay.exitTime).getTime():dayEnd.getTime();
-     return clippedStart>=entry&&clippedStart<exit;
-    });
-    if(insidePlant)continue;
-    const milliseconds=clippedEnd-clippedStart;
-    outsideMs+=milliseconds;
-    const name=locationName(current);
-    if(name)outsideLocations.set(name,(outsideLocations.get(name)||0)+milliseconds);
+
+   const firstRecord=validRecords[0];
+   if(firstRecord.time>dayStartMs){
+    const leadMs=overlapMs(dayStartMs,firstRecord.time,dayStartMs,dayEndMs);
+    outsideMs+=addAllocation(plantTotals,outsideLocations,leadMs,firstRecord.status);
    }
-   const plantMs=[...plantTotals.values()].reduce((sum,value)=>sum+value,0);
-   const signalLossMs=Math.max(0,elapsedMs-plantMs-outsideMs);
+
+   for(let index=0;index<validRecords.length-1;index++){
+    const current=validRecords[index],next=validRecords[index+1];
+    outsideMs+=allocateInterval(plantTotals,outsideLocations,current.time,next.time,current.status,next.status,dayStartMs,dayEndMs);
+   }
+
+   const lastRecord=validRecords[validRecords.length-1];
+   if(lastRecord.time<dayEndMs){
+    const tailMs=overlapMs(lastRecord.time,dayEndMs,dayStartMs,dayEndMs);
+    outsideMs+=addAllocation(plantTotals,outsideLocations,tailMs,lastRecord.status);
+   }
+
+   const {balancedPlants,balancedOutside}=balanceDayMinutes(plantTotals,outsideMs,elapsedMs);
    const locations=[...outsideLocations.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]));
    rows.push({
     date:formatDay(dayNumber),
     vehicleNumber:number,
-    plantStayHour:plantTotals.size?[...plantTotals.entries()].map(([name,milliseconds])=>`${name} – ${formatDuration(milliseconds)} Hrs`).join(', '):'',
-    outsideStayHour:outsideMs>0?formatDuration(outsideMs):'',
-    outsideLocation1:outsideMs>0?(locations[0]?.[0]||''):'',
-    outsideLocation2:outsideMs>0?(locations[1]?.[0]||''):'',
-    gpsSignalLoss:formatDuration(signalLossMs)
+    plantStayHour:balancedPlants.length?balancedPlants.map(([name,minutes])=>`${name} – ${formatMinutes(minutes)} Hrs`).join(', '):'',
+    outsideStayHour:balancedOutside>0?formatMinutes(balancedOutside):'',
+    outsideLocation1:balancedOutside>0?(locations[0]?.[0]||''):'',
+    outsideLocation2:balancedOutside>0?(locations[1]?.[0]||''):'',
+    gpsSignalLoss:''
    });
   }
  }

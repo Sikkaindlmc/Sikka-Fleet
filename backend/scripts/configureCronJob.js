@@ -25,6 +25,7 @@ async function main() {
       job: {
         url: 'https://fleet.sikkaind.com/api/sync/cron',
         requestMethod: 'GET',
+        schedule: { ...(job.schedule || {}), minutes: [0, 15, 30, 45] },
         extendedData: { ...(job.extendedData || {}), headers }
       }
     }, {

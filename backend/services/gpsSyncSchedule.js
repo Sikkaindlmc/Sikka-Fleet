@@ -2,14 +2,14 @@
 
 const crypto = require('crypto');
 
-const GPS_SYNC_INTERVAL_MS = 30 * 60 * 1000;          // auto sync every 30 min
+const GPS_SYNC_INTERVAL_MS = 15 * 60 * 1000;          // auto sync every 15 min
 const GPS_SYNC_RETRY_MS = 5 * 60 * 1000;              // retry 5 min after a failure
-const GPS_SYNC_DUPLICATE_WINDOW_MS = 25 * 60 * 1000;
-const GPS_SYNC_RECOVERY_AGE_MS = 35 * 60 * 1000;
-const GPS_SYNC_DELAYED_AGE_MS = 45 * 60 * 1000;
+const GPS_SYNC_DUPLICATE_WINDOW_MS = 12 * 60 * 1000;
+const GPS_SYNC_RECOVERY_AGE_MS = 20 * 60 * 1000;
+const GPS_SYNC_DELAYED_AGE_MS = 25 * 60 * 1000;
 const GPS_SYNC_HEARTBEAT_MS = 30 * 1000;              // built-in scheduler heartbeat
 const GPS_SYNC_EXTERNAL_HEARTBEAT_MAX_AGE_MS =
-  GPS_SYNC_INTERVAL_MS * 2 + 5 * 60 * 1000;           // cron-job.org: allow 65 min
+  GPS_SYNC_INTERVAL_MS * 2 + 5 * 60 * 1000;           // cron-job.org: allow 35 min
 const GPS_SYNC_CLOCK_SKEW_MS = 60 * 1000;             // tolerate small clock differences
 const GPS_SYNC_STALE_LOCK_MS = 5 * 60 * 1000;         // "in progress" for >5 min = stuck
 

@@ -21,7 +21,7 @@ test('Monday includes only documents expiring within 0 to 30 days',async()=>{
 });
 
 test('Monday and expiry-day selection is dry-run safe without recipients',async()=>{
- const now=new Date('2026-12-28T03:30:00Z');
+ const now=new Date('2026-12-28T05:30:00Z');
  const models={
   VehicleDocument:{find:()=>leanRecords([
    {_id:'v1',vehicleNumber:'UP14AA0001',registration:{validTo:'2026-12-28T00:00:00Z'}},
@@ -31,10 +31,68 @@ test('Monday and expiry-day selection is dry-run safe without recipients',async(
   NotificationRecipient:{find:()=>leanRecords([])}
  };
  const result=await notificationService.runDaily(models,{now,dedupeSuffix:'test'});
- assert.equal(result.sameDay.documents,1);
- assert.equal(result.weekly.documents,1);
- assert.equal(result.sameDay.sentSms,0);
- assert.equal(result.sameDay.sentEmail,0);
+ assert.equal(result.documents,2);
+ assert.equal(result.sentSms,0);
+ assert.equal(result.sentEmail,0);
+});
+
+test('daily 11 AM email includes Expiring, Expired, and Updated documents and never sends SMS',async()=>{
+ const now=new Date('2026-12-31T05:30:00Z'); // 11:00 AM IST
+ const since=new Date('2026-12-30T05:30:00Z');
+ const models={
+  VehicleDocument:{find:()=>leanRecords([
+   {_id:'v1',vehicleNumber:'UP14AA0001',insurance:{validTo:'2027-01-10T00:00:00Z'}},
+   {_id:'v2',vehicleNumber:'UP14AA0002',fitness:{validTo:'2026-12-20T00:00:00Z'}},
+   {_id:'v3',vehicleNumber:'UP14AA0003',puc:{validTo:'2027-12-31T00:00:00Z'}}
+  ])},
+  DriverRegister:{find:()=>leanRecords([])},
+  NotificationEvent:{find:()=>leanRecords([
+   {kind:'extended',targetType:'vehicle',targetId:'v3',certificateType:'puc',createdAt:new Date('2026-12-30T10:00:00Z')}
+  ])},
+  DocumentVersion:{find:()=>leanRecords([])},
+  NotificationRecipient:{find:()=>leanRecords([])}
+ };
+ const docs=await notificationService.collectDailyEmailDocuments(models,now,since);
+ assert.equal(docs.length,3);
+ assert.deepEqual(
+  docs.map(d=>({v:d.targetName,t:d.documentType,s:d.status})),
+  [
+   {v:'UP14AA0002',t:'Fitness',s:'Expired'},
+   {v:'UP14AA0001',t:'Insurance',s:'Expiring'},
+   {v:'UP14AA0003',t:'PUC',s:'Updated'}
+  ]
+ );
+ const html=notificationService.buildDailyEmailHtml(docs);
+ assert.match(html,/Vehicle Number/);
+ assert.match(html,/Document Type/);
+ assert.match(html,/Expiry Date/);
+ assert.match(html,/Status/);
+ assert.match(html,/UP14AA0001/);
+ assert.match(html,/UP14AA0002/);
+ assert.match(html,/UP14AA0003/);
+ assert.match(html,/31-Dec-2027/);
+
+ const smsResult=await notificationService.sendSmsForDocuments(models,{value:'+919876543210'},docs);
+ assert.equal(smsResult.sent,0);
+ assert.equal(smsResult.disabled,true);
+});
+
+test('daily email does not send when there is nothing to report',async()=>{
+ const now=new Date('2026-12-31T05:30:00Z');
+ const models={
+  VehicleDocument:{find:()=>leanRecords([
+   {_id:'v1',vehicleNumber:'UP14AA0001',insurance:{validTo:'2027-06-01T00:00:00Z'}}
+  ])},
+  DriverRegister:{find:()=>leanRecords([])},
+  NotificationEvent:{find:()=>leanRecords([])},
+  DocumentVersion:{find:()=>leanRecords([])},
+  NotificationRecipient:{find:()=>leanRecords([{_id:'r1',type:'email',value:'test@example.com',enabled:true}])}
+ };
+ const result=await notificationService.runDailyEmail(models,{now,since:new Date('2026-12-30T05:30:00Z')});
+ assert.equal(result.documents,0);
+ assert.equal(result.skipped,true);
+ assert.equal(result.sentEmail,0);
+ assert.equal(result.sentSms,0);
 });
 
 test('SMS summary preserves more than five documents across chunks',()=>{

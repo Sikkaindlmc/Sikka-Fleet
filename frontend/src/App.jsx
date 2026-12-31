@@ -1018,28 +1018,39 @@ function vehicleMapIcon(vehicle,settings={}){
 }
 const LIVE_TRACKING_DEFAULT_CENTER=[28.5,78.4];
 const LIVE_TRACKING_DEFAULT_ZOOM=7;
-function OpenStreetMap({vehicles=[],selectedVehicleNumber,onSelect,settings={},showRoute=false}){
+const TRACKING_DEFAULT_CENTER=[28.6692,77.4538];
+const TRACKING_DEFAULT_ZOOM=12;
+function OpenStreetMap({vehicles=[],selectedVehicleNumber,searchQuery='',onSelect,settings={},showRoute=false}){
  const container=React.useRef(null);
  const mapRef=React.useRef(null);
  const markersRef=React.useRef(new Map());
  const routeRef=React.useRef(null);
+ const vehiclesRef=React.useRef(vehicles);
+ vehiclesRef.current=vehicles;
  const [tileError,setTileError]=useState(false);
  useEffect(()=>{
   if(!container.current)return;
   const markers=markersRef.current;
-  const map=L.map(container.current,{scrollWheelZoom:true}).setView([20.5937,78.9629],5);
+  const initialCenter=showRoute?[20.5937,78.9629]:TRACKING_DEFAULT_CENTER;
+  const initialZoom=showRoute?5:TRACKING_DEFAULT_ZOOM;
+  const map=L.map(container.current,{scrollWheelZoom:true}).setView(initialCenter,initialZoom);
   const tiles=L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
    maxZoom:19,attribution:'&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>'
   }).addTo(map);
   tiles.on('tileerror',()=>setTileError(true));
   mapRef.current=map;
   const resize=setTimeout(()=>map.invalidateSize(),100);
+  const observer=typeof ResizeObserver!=='undefined'
+   ?new ResizeObserver(()=>map.invalidateSize())
+   :null;
+  observer?.observe(container.current);
   return ()=>{
    clearTimeout(resize);
+   observer?.disconnect();
    markers.clear();
    map.remove();
   };
- },[]);
+ },[showRoute]);
  useEffect(()=>{
   const map=mapRef.current;
   if(!map)return;
@@ -1082,13 +1093,28 @@ function OpenStreetMap({vehicles=[],selectedVehicleNumber,onSelect,settings={},s
     markersRef.current.delete(key);
    }
   });
-  if(points.length){
-   const bounds=L.latLngBounds(points.map(point=>[Number(point.lat),Number(point.lng)]));
-   map.fitBounds(bounds,{padding:[32,32],maxZoom:13});
-  }else if(showRoute){
-   map.setView([20.5937,78.9629],5);
+  if(showRoute){
+   if(points.length){
+    const bounds=L.latLngBounds(points.map(point=>[Number(point.lat),Number(point.lng)]));
+    map.fitBounds(bounds,{padding:[32,32],maxZoom:13});
+   }else{
+    map.setView([20.5937,78.9629],5);
+   }
   }
  },[vehicles,settings,showRoute,onSelect]);
+ useEffect(()=>{
+  const map=mapRef.current;
+  const query=String(searchQuery||'').trim();
+  if(!map||showRoute||!query)return;
+  const points=(vehiclesRef.current||[]).filter(validGpsPoint);
+  if(!points.length)return;
+  if(points.length===1){
+   map.setView([Number(points[0].lat),Number(points[0].lng)],Math.max(map.getZoom(),13),{animate:true});
+  }else{
+   const bounds=L.latLngBounds(points.map(point=>[Number(point.lat),Number(point.lng)]));
+   map.fitBounds(bounds,{padding:[32,32],maxZoom:13});
+  }
+ },[searchQuery,showRoute]);
  useEffect(()=>{
   const map=mapRef.current;
   if(!map||!selectedVehicleNumber)return;
@@ -1245,7 +1271,7 @@ function Gps(){
   <div><small>GPS Data Last Updated (IST)</small><b>{fmtIst(syncStatus.gpsDataLastUpdated)}</b></div>
  </div>
  <div className="gps-stats">{[['Registered',data.registeredCount||0],['Moving',data.summary?.moving||0],['Stopped',data.summary?.stopped||0],['IGN ON',data.summary?.ignitionOn||0],['IGN OFF',data.summary?.ignitionOff||0],['No GPS data',data.summary?.notResponding||0]].map(([label,value])=><div className="gps-stat" key={label}><small>{label}</small><b>{value}</b></div>)}</div>
- <div className="gps-layout"><div className="gps-map"><OpenStreetMap vehicles={live} selectedVehicleNumber={selected?.vehicleNumber} onSelect={setSelected} settings={settings}/></div>
+ <div className="gps-layout"><div className="gps-map"><OpenStreetMap vehicles={live} selectedVehicleNumber={selected?.vehicleNumber} searchQuery={search} onSelect={setSelected} settings={settings}/></div>
  <div className="gps-list">
   <div className="filters"><div className="search-box"><Search/><input placeholder="Search" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={provider} onChange={e=>setProvider(e.target.value)} aria-label="Filter by GPS provider"><option value="">All providers ({data.live.length})</option>{providerHealth.map(item=><option key={item.name} value={item.name}>{item.name==='FleetX'?'FleetX':'WheelsEye'} ({item.count})</option>)}</select><select value={running} onChange={e=>setRunning(e.target.value)}><option value="">Running Status</option><option value="running">Moving</option><option value="idle">Idle</option><option value="stopped">Stopped / Parked</option></select></div>
   <Table headers={['Vehicle','Provider','Fleet Type','Running','IGN','Speed','GPS data','Full address','Latitude','Longitude','Street / Plot','Sector','Nearest location','Distance','City / Village','District','Division','PIN Code','State','Country','Location provider','Nearby provider','Last updated','Driver',...(canTrack?['Track Now']:[]),...(canManage?['Share']:[])]} rows={live.map(v=>{

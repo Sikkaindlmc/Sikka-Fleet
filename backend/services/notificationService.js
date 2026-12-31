@@ -219,38 +219,8 @@ async function record(models,row){
  return models.NotificationDelivery.create(row);
 }
 
-async function sendSmsForDocuments(models,recipient,documents,kind='alert',dedupeSuffix='',createdBy=null,createdByName=''){
- const latest=await collectBellNotifications(models,new Date());
- const latestKeys=new Set(latest.filter(item=>item.kind!=='extended'&&item.remaining>=0&&item.remaining<=30).map(item=>item.documentKey));
- documents=documents.filter(doc=>latestKeys.has(doc.documentKey)||latest.some(item=>item.targetId===doc.targetId&&item.certificateType===doc.certificateType));
- if(!documents.length)return {skipped:true,sent:0,failed:0,smsCount:0};
- const chunks=splitSmsDocuments(documents);
- const dateKey=indiaToday();
- const notificationType=kind==='Auto - Weekly'?'weekly':kind==='Auto - Same Day'?'same-day':kind==='renewed'?'renewed':'manual';
- const dedupeKey=`${kind}:${dateKey}:${documents.map(doc=>doc.documentKey).sort().join('|')}`;
- if(await deliverySentToday(models,'sms',recipient.value,dedupeKey,dateKey))return {skipped:true,sent:0,failed:0,smsCount:chunks.length};
- let sent=0,failed=0;
- let lineNumber=1;
- for(const chunk of chunks){
-  const message=smsSummary(chunk,lineNumber);
-  lineNumber+=chunk.length;
-  try{
-   const providerMessageId=await sendTextBeeSms(recipient.value,message);
-   sent++;await record(models,{
-    channel:'sms',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-    kind,dateKey,scheduledDate:dateKey,notificationType,dedupeKey,documentKeys:chunk.map(doc=>doc.documentKey),status:'sent',
-    message,providerMessageId,smsCount:1,sentAt:new Date(),createdBy,
-    createdByName
-   });
-  }catch(error){
-   failed++;await record(models,{
-    channel:'sms',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-    kind,dateKey,scheduledDate:dateKey,notificationType,dedupeKey,documentKeys:chunk.map(doc=>doc.documentKey),status:'failed',
-    message,error:String(error.response?.data?.error||error.message||error),smsCount:1,createdBy,createdByName
-   });
-  }
- }
- return {sent,failed,smsCount:sent};
+async function sendSmsForDocuments(){
+ return {skipped:true,sent:0,failed:0,smsCount:0,disabled:true};
 }
 
 async function sendEmailForDocuments(models,recipient,documents,kind='alert',dedupeSuffix='',createdBy=null,createdByName=''){
@@ -292,11 +262,136 @@ async function sendEmailForDocuments(models,recipient,documents,kind='alert',ded
  }
 }
 
-async function runDaily(models,options={}){
+async function getPreviousDailyEmailTime(models,now=new Date()){
+ if(models.NotificationSchedulerRun?.findOne){
+  const prevRun=await models.NotificationSchedulerRun.findOne({kind:'Auto - Daily',status:'completed'}).sort({completedAt:-1}).lean();
+  if(prevRun?.completedAt)return new Date(prevRun.completedAt);
+ }
+ if(models.NotificationDelivery?.findOne){
+  const prevDelivery=await models.NotificationDelivery.findOne({channel:'email',kind:'Auto - Daily',status:'sent'}).sort({sentAt:-1,createdAt:-1}).lean();
+  if(prevDelivery?.sentAt||prevDelivery?.createdAt)return new Date(prevDelivery.sentAt||prevDelivery.createdAt);
+ }
+ return new Date(now.getTime()-24*60*60*1000);
+}
+
+async function collectDailyEmailDocuments(models,now=new Date(),since=null){
+ const cutoff=since||await getPreviousDailyEmailTime(models,now);
+ const [vehicles,drivers,extendedEvents,versions]=await Promise.all([
+  models.VehicleDocument.find({}).lean(),
+  models.DriverRegister.find({}).lean(),
+  models.NotificationEvent?.find?models.NotificationEvent.find({kind:'extended',createdAt:{$gt:cutoff}}).lean():[],
+  models.DocumentVersion?.find?models.DocumentVersion.find({createdAt:{$gt:cutoff}}).lean():[]
+ ]);
+ const updatedKeys=new Set();
+ for(const event of extendedEvents||[]){
+  if(event?.targetType&&event?.targetId&&event?.certificateType){
+   updatedKeys.add(`${event.targetType}:${String(event.targetId)}:${event.certificateType}`);
+  }
+ }
+ for(const version of versions||[]){
+  if(version?.ownerType&&version?.ownerId&&version?.certificateType){
+   updatedKeys.add(`${version.ownerType}:${String(version.ownerId)}:${version.certificateType}`);
+  }
+ }
+ const documents=[];
+ for(const vehicle of vehicles){
+  for(const [field,label] of Object.entries(VEHICLE_FIELDS)){
+   const validTo=vehicle[field]?.validTo;
+   const remaining=remainingDays(validTo,now);
+   const isUpdated=updatedKeys.has(`vehicle:${String(vehicle._id)}:${field}`)&&Boolean(validTo);
+   let status='';
+   if(isUpdated)status='Updated';
+   else if(remaining!==null&&remaining<0)status='Expired';
+   else if(remaining!==null&&remaining>=0&&remaining<=30)status='Expiring';
+   if(!status)continue;
+   documents.push({
+    documentKey:`vehicle:${vehicle._id}:${field}:${String(validTo)}`,
+    targetType:'vehicle',targetName:vehicle.vehicleNumber,
+    targetId:String(vehicle._id),certificateType:field,
+    documentType:label,validTo,remaining,status
+   });
+  }
+ }
+ for(const driver of drivers){
+  for(const [field,label] of Object.entries(DRIVER_FIELDS)){
+   const validTo=driver[field]?.validTo;
+   const remaining=remainingDays(validTo,now);
+   const isUpdated=updatedKeys.has(`driver:${String(driver._id)}:${field}`)&&Boolean(validTo);
+   let status='';
+   if(isUpdated)status='Updated';
+   else if(remaining!==null&&remaining<0)status='Expired';
+   else if(remaining!==null&&remaining>=0&&remaining<=30)status='Expiring';
+   if(!status)continue;
+   documents.push({
+    documentKey:`driver:${driver._id}:${field}:${String(validTo)}`,
+    targetType:'driver',targetName:driver.fullName,
+    targetId:String(driver._id),certificateType:field,
+    documentType:label,validTo,remaining,status
+   });
+  }
+ }
+ const order={Expired:0,Expiring:1,Updated:2};
+ documents.sort((a,b)=>(order[a.status]-order[b.status])||(Number(a.remaining||0)-Number(b.remaining||0))||String(a.targetName).localeCompare(String(b.targetName)));
+ return documents;
+}
+
+function buildDailyEmailHtml(documents){
+ const rows=documents.map(doc=>`<tr><td>${escapeHtml(doc.targetName)}</td><td>${escapeHtml(doc.documentType)}</td><td>${escapeHtml(indiaDateLabel(doc.validTo))}</td><td>${escapeHtml(doc.status)}</td></tr>`).join('');
+ return `<h2>Sikka Fleet - Daily Document Notification</h2><table border="1" cellpadding="8" cellspacing="0"><thead><tr><th>Vehicle Number</th><th>Document Type</th><th>Expiry Date</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function runDailyEmail(models,options={}){
  const now=options.now||new Date();
- const sameDay=await runSameDay(models,now,options);
- const weekly=await runWeekly(models,now,options);
- return {sameDay,weekly};
+ const documents=await collectDailyEmailDocuments(models,now,options.since||null);
+ if(!documents.length){
+  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:0,skipped:true};
+ }
+ const recipients=await models.NotificationRecipient.find({enabled:true,type:'email'}).lean();
+ if(!recipients.length){
+  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:documents.length};
+ }
+ const dateKey=indiaToday(now);
+ const transport=createSmtpTransport();
+ const subject=`Sikka Fleet - Daily Document Notification (${documents.length} document${documents.length===1?'':'s'})`;
+ const html=buildDailyEmailHtml(documents);
+ const dedupeKey=`Auto - Daily:${dateKey}:${documents.map(doc=>`${doc.documentKey}:${doc.status}`).sort().join('|')}`;
+ let sentEmail=0,failedEmail=0;
+ for(const recipient of recipients){
+  if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey))continue;
+  if(!transport){
+   failedEmail++;
+   await record(models,{
+    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+    kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+    dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
+    message:subject,error:'SMTP is not configured',smsCount:0
+   });
+   continue;
+  }
+  try{
+   const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
+   await record(models,{
+    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+    kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+    dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'sent',
+    message:subject,providerMessageId:String(result.messageId||''),smsCount:0,sentAt:now
+   });
+   sentEmail++;
+  }catch(error){
+   await record(models,{
+    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+    kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+    dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
+    message:subject,error:String(error.message||error),smsCount:0
+   });
+   failedEmail++;
+  }
+ }
+ return {sentSms:0,failedSms:0,sentEmail,failedEmail,documents:documents.length};
+}
+
+async function runDaily(models,options={}){
+ return runDailyEmail(models,options);
 }
 
 async function runSameDay(models,now=new Date(),options={}){
@@ -308,25 +403,20 @@ async function runSameDay(models,now=new Date(),options={}){
   targetName:item.targetName,
   certificateType:item.certificateType,
   licenceType:item.licenceType,
-  documentType:item.certificateType?item.documentType:item.documentType,
+  documentType:item.documentType,
   validTo:item.validTo,
   remaining:item.remaining,
   status:item.expired?'EXPIRED':item.remaining===0?'TODAY':'EXPIRING',
   displayMessage:item.displayMessage
  }));
  if(!documents.length)return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:0};
- const recipients=await models.NotificationRecipient.find({enabled:true}).lean();
- let sentSms=0,failedSms=0,sentEmail=0,failedEmail=0;
+ const recipients=await models.NotificationRecipient.find({enabled:true,type:'email'}).lean();
+ let sentEmail=0,failedEmail=0;
  for(const recipient of recipients){
-  if(recipient.type==='sms'){
-   const result=await sendSmsForDocuments(models,recipient,documents,'Auto - Same Day',options.dedupeSuffix||'same-day');
-   sentSms+=result.sent||0;failedSms+=result.failed||0;
-  }else{
-   const result=await sendEmailForDocuments(models,recipient,documents,'Auto - Same Day',options.dedupeSuffix||'same-day');
-   sentEmail+=result.sent||0;failedEmail+=result.failed||0;
-  }
+  const result=await sendEmailForDocuments(models,recipient,documents,'Auto - Same Day',options.dedupeSuffix||'same-day');
+  sentEmail+=result.sent||0;failedEmail+=result.failed||0;
  }
- return {sentSms,failedSms,sentEmail,failedEmail,documents:documents.length};
+ return {sentSms:0,failedSms:0,sentEmail,failedEmail,documents:documents.length};
 }
 
 async function runWeekly(models,now=new Date(),options={}){
@@ -340,19 +430,14 @@ async function runWeekly(models,now=new Date(),options={}){
   status:item.expired?'EXPIRED':'EXPIRING',displayMessage:item.displayMessage
  }));
  if(!documents.length)return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:0};
- const recipients=await models.NotificationRecipient.find({enabled:true}).lean();
- let sentSms=0,failedSms=0,sentEmail=0,failedEmail=0;
+ const recipients=await models.NotificationRecipient.find({enabled:true,type:'email'}).lean();
+ let sentEmail=0,failedEmail=0;
  for(const recipient of recipients){
-  if(recipient.type==='sms'){
-   const result=await sendSmsForDocuments(models,recipient,documents,'Auto - Weekly',options.dedupeSuffix||'weekly');
-   sentSms+=result.sent||0;failedSms+=result.failed||0;
-  }else{
-   const result=await sendEmailForDocuments(models,recipient,documents,'Auto - Weekly',options.dedupeSuffix||'weekly');
-   sentEmail+=result.sent||0;failedEmail+=result.failed||0;
-  }
+  const result=await sendEmailForDocuments(models,recipient,documents,'Auto - Weekly',options.dedupeSuffix||'weekly');
+  sentEmail+=result.sent||0;failedEmail+=result.failed||0;
  }
- return {sentSms,failedSms,sentEmail,failedEmail,documents:documents.length};
- }
+ return {sentSms:0,failedSms:0,sentEmail,failedEmail,documents:documents.length};
+}
 
  async function runSchedulerEvent(models,eventKey,kind,scheduledDate,runner){
   if(!models.NotificationSchedulerRun)return runner();
@@ -445,8 +530,8 @@ async function runWeekly(models,now=new Date(),options={}){
 }
 
 module.exports={
- collectDocuments,indiaToday,remainingDays,normalizeMobile,normalizeRecipientMobile,normalizeRecipientEmail,
- runDaily,runSameDay,runWeekly,runSchedulerEvent,sendRenewed,sendSmsForDocuments,sendEmailForDocuments,
+ collectDocuments,collectDailyEmailDocuments,buildDailyEmailHtml,indiaToday,remainingDays,normalizeMobile,normalizeRecipientMobile,normalizeRecipientEmail,
+ runDaily,runDailyEmail,runSameDay,runWeekly,runSchedulerEvent,sendRenewed,sendSmsForDocuments,sendEmailForDocuments,
  collectBellNotifications,splitSmsDocuments,
  smsSummary,emailRows,buildRenewalPreview,sendTextBeeSms,createSmtpTransport
 };

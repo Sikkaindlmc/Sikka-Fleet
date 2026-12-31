@@ -415,10 +415,10 @@ const notificationDeliverySchema=new mongoose.Schema({
  recipientId:{type:mongoose.Schema.Types.ObjectId,ref:'NotificationRecipient',default:null},
  recipientName:{type:String,default:''},
  recipientValue:{type:String,required:true,index:true},
- kind:{type:String,enum:['Manual','Auto - Weekly','Auto - Same Day','Auto - Renewed'],required:true,index:true},
+ kind:{type:String,enum:['Manual','Auto - Daily','Auto - Weekly','Auto - Same Day','Auto - Renewed'],required:true,index:true},
  dateKey:{type:String,required:true,index:true},
  scheduledDate:{type:String,default:''},
- notificationType:{type:String,enum:['manual','weekly','same-day','renewed'],default:'manual'},
+ notificationType:{type:String,enum:['manual','daily','weekly','same-day','renewed'],default:'manual'},
  dedupeKey:{type:String,required:true,index:true},
  documentKeys:[{type:String}],
  status:{type:String,enum:['sent','failed'],required:true,index:true},
@@ -435,7 +435,7 @@ notificationDeliverySchema.index({channel:1,status:1,createdAt:-1});
 
 const notificationSchedulerRunSchema=new mongoose.Schema({
  eventKey:{type:String,required:true,unique:true,index:true},
- kind:{type:String,enum:['Auto - Weekly','Auto - Same Day'],required:true,index:true},
+ kind:{type:String,enum:['Auto - Daily','Auto - Weekly','Auto - Same Day'],required:true,index:true},
  scheduledDate:{type:String,required:true,index:true},
  status:{type:String,enum:['running','completed','failed'],default:'running',index:true},
  result:Object,

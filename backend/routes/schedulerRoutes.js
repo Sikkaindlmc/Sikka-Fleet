@@ -124,8 +124,8 @@ function createSchedulerRouter({ auth, requireAdmin, models, recoverStale }) {
       lastExecution: latestRun?.time || null,
       nextExecution: job ? toIso(job.nextExecution) : toIso(configuration?.nextExecutionAt),
       intervalMinutes: job
-        ? inferIntervalMinutes(job.schedule) || 30
-        : Number(configuration?.intervalMinutes) || 30,
+        ? inferIntervalMinutes(job.schedule) || 15
+        : Number(configuration?.intervalMinutes) || 15,
       lastDurationMs: latestRun?.durationMs ?? null,
       syncedCount: Number(latestRun?.syncedCount) || 0,
       skippedCount: Number(latestRun?.skippedCount) || 0,

@@ -2,8 +2,8 @@
 
 const express=require('express');
 const {
- collectDocuments,collectBellNotifications,splitSmsDocuments,indiaToday,remainingDays,normalizeMobile,
- normalizeRecipientMobile,normalizeRecipientEmail,runDaily,runSameDay,runWeekly,runSchedulerEvent,buildRenewalPreview,sendSmsForDocuments,sendEmailForDocuments,sendTextBeeSms,createSmtpTransport
+ collectDocuments,collectDailyEmailDocuments,collectBellNotifications,splitSmsDocuments,indiaToday,remainingDays,normalizeMobile,
+ normalizeRecipientMobile,normalizeRecipientEmail,runDailyEmail,runSchedulerEvent,buildRenewalPreview,sendEmailForDocuments,createSmtpTransport
 }=require('../services/notificationService');
 
 function validEmail(value){
@@ -251,59 +251,26 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
    ?documents.filter(item=>notificationKeys.includes(String(item.documentKey)))
    :documents;
   if(!selectedDocuments.length)return res.status(400).json({error:'No expiry notifications'});
-  const recipientFilter={enabled:true};
+  const recipientFilter={enabled:true,type:'email'};
   if(recipientIds.length)recipientFilter._id={$in:recipientIds};
-  if(channels.length===1)recipientFilter.type=channels[0];
   const recipients=await models.NotificationRecipient.find(recipientFilter).sort({type:1,name:1}).lean();
   let sentSms=0,failedSms=0,sentEmail=0,failedEmail=0;
   for(const recipient of recipients){
-   if(recipient.type==='sms'&&channels.includes('sms')){
-    const result=await sendSmsForDocuments(models,recipient,selectedDocuments,'Manual','manual',req.user.sub,req.user.fullName);
-    sentSms+=result.sent||0;failedSms+=result.failed||0;
-   }
    if(recipient.type==='email'&&channels.includes('email')){
     const result=await sendEmailForDocuments(models,recipient,selectedDocuments,'Manual','manual',req.user.sub,req.user.fullName);
     sentEmail+=result.sent||0;failedEmail+=result.failed||0;
    }
   }
-  await audit('send_manual_notification',req.user.sub,{adminName:req.user.fullName,channels,recipientCount:recipients.length,documentCount:selectedDocuments.length,sentSms,failedSms,sentEmail,failedEmail},req);
-  res.json({sentSms,failedSms,sentEmail,failedEmail,numbers:recipients.filter(r=>r.type==='sms').length,emails:recipients.filter(r=>r.type==='email').length});
+  await audit('send_manual_notification',req.user.sub,{adminName:req.user.fullName,channels:['email'],recipientCount:recipients.length,documentCount:selectedDocuments.length,sentSms,failedSms,sentEmail,failedEmail},req);
+  res.json({sentSms:0,failedSms:0,sentEmail,failedEmail,numbers:0,emails:recipients.length});
  });
 
- router.post('/send-all-sms',async(req,res)=>{
-  if(req.body.confirm!==true)return res.status(400).json({error:'Confirmation required'});
-  if(!req.user.isAdmin)return res.status(403).json({error:'Admin access required'});
-  const bellItems=await collectBellNotifications(models);
-  const documents=bellItems.filter(item=>item.kind!=='extended');
-  if(!documents.length)return res.status(400).json({error:'No expiry notifications'});
-  const recipients=await models.NotificationRecipient.find({enabled:true,type:'sms'}).lean();
-  let sent=0,failed=0;
-  for(const recipient of recipients){
-   const result=await sendSmsForDocuments(models,recipient,documents,'Manual','send-all',req.user.sub,req.user.fullName);
-   sent+=result.sent||0;failed+=result.failed||0;
-  }
-  await audit('send_all_notification_sms',req.user.sub,{sent,failed,numbers:recipients.length},req);
-  res.json({sent,failed,numbers:recipients.length});
+ router.post('/send-all-sms',async(_req,res)=>{
+  res.status(410).json({error:'SMS sending is disabled for Document Notifications'});
  });
 
- router.post('/send-sms',async(req,res)=>{
-  if(!req.user.isAdmin)return res.status(403).json({error:'Admin access required'});
-  if(req.body.confirm!==true)return res.status(400).json({error:'Confirmation required'});
-  const {targetType,targetId,certificateType}=req.body;
-  if(!targetType||!targetId||!certificateType)return res.status(400).json({error:'Notification details are required'});
-  const bellItems=await collectBellNotifications(models);
-  const document=bellItems.find(item=>item.targetType===targetType&&String(item.targetId)===String(targetId)&&item.certificateType===certificateType);
-  if(!document)return res.status(404).json({error:'Document is no longer expiring'});
-  const recipientFilter={enabled:true,type:'sms'};
-  if(Array.isArray(req.body.recipientIds)&&req.body.recipientIds.length)recipientFilter._id={$in:req.body.recipientIds};
-  const recipients=await models.NotificationRecipient.find(recipientFilter).lean();
-  let sent=0,failed=0;
-  for(const recipient of recipients){
-   const result=await sendSmsForDocuments(models,recipient,[document],'Manual',document.documentKey,req.user.sub,req.user.fullName);
-   sent+=result.sent||0;failed+=result.failed||0;
-  }
-  await audit('send_notification_sms',req.user.sub,{targetType,targetId,certificateType,sent,failed},req);
-  res.json({sent,failed,numbers:recipients.length});
+ router.post('/send-sms',async(_req,res)=>{
+  res.status(410).json({error:'SMS sending is disabled for Document Notifications'});
  });
 
  router.post('/run-daily',async(req,res)=>{
@@ -313,12 +280,8 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const secret=authorization.replace(/^Bearer\s+/i,'')||String(req.get('x-cron-secret')||'');
   if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
   const dateKey=indiaToday();
-  const sameDay=await runSchedulerEvent(models,`same-day:${dateKey}`,'Auto - Same Day',dateKey,()=>runSameDay(models));
-  const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(new Date())==='Monday';
-  const weekly=monday
-   ?await runSchedulerEvent(models,`weekly:${dateKey}`,'Auto - Weekly',dateKey,()=>runWeekly(models))
-   :{skipped:true,reason:'not Monday'};
-  res.json({sameDay,weekly});
+  const daily=await runSchedulerEvent(models,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>runDailyEmail(models));
+  res.json({daily});
  });
 
  return router;

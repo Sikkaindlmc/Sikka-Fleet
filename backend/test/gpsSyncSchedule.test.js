@@ -12,20 +12,20 @@ test('a failed GPS sync is retryable exactly five minutes later',()=>{
  assert.equal(getGpsRetryAt(now).getTime()-now.getTime(),GPS_SYNC_RETRY_MS);
 });
 
-test('duplicate triggers skip within 25 minutes of a successful sync',()=>{
+test('duplicate triggers skip within 12 minutes of a successful sync',()=>{
  const now=new Date('2026-11-25T05:30:00.000Z');
- assert.equal(isLastSuccessfulSyncRecent(new Date(now.getTime()-25*60*1000+1),now),true);
- assert.equal(isLastSuccessfulSyncRecent(new Date(now.getTime()-25*60*1000),now),false);
+ assert.equal(isLastSuccessfulSyncRecent(new Date(now.getTime()-12*60*1000+1),now),true);
+ assert.equal(isLastSuccessfulSyncRecent(new Date(now.getTime()-12*60*1000),now),false);
  assert.equal(isLastSuccessfulSyncRecent(null,now),false);
 });
 
 test('self-healing and delayed states use persisted successful-sync time',()=>{
  const now=new Date('2026-11-25T05:30:00.000Z');
- assert.equal(shouldSelfHealSync(new Date(now.getTime()-35*60*1000),now),false);
- assert.equal(shouldSelfHealSync(new Date(now.getTime()-35*60*1000-1),now),true);
+ assert.equal(shouldSelfHealSync(new Date(now.getTime()-20*60*1000),now),false);
+ assert.equal(shouldSelfHealSync(new Date(now.getTime()-20*60*1000-1),now),true);
  assert.equal(shouldSelfHealSync(null,now),true);
- assert.equal(isGpsSyncDelayed(new Date(now.getTime()-45*60*1000),now),false);
- assert.equal(isGpsSyncDelayed(new Date(now.getTime()-45*60*1000-1),now),true);
+ assert.equal(isGpsSyncDelayed(new Date(now.getTime()-25*60*1000),now),false);
+ assert.equal(isGpsSyncDelayed(new Date(now.getTime()-25*60*1000-1),now),true);
  assert.equal(isGpsSyncDelayed(null,now),true);
 });
 
@@ -75,12 +75,12 @@ test('scheduler secret comparison rejects missing, mismatched, and differently s
  assert.equal(isGpsSchedulerSecretValid(undefined,'secret-value'),false);
 });
 
-test('automatic syncs stay aligned to fixed UTC half-hour slots',()=>{
+test('automatic syncs stay aligned to fixed UTC 15-minute slots',()=>{
  const finishedAt=new Date('2026-11-24T05:07:00.000Z');
- assert.equal(GPS_SYNC_INTERVAL_MS,1800000);
+ assert.equal(GPS_SYNC_INTERVAL_MS,900000);
  assert.equal(
   getNextScheduledSyncAt(finishedAt).toISOString(),
-  '2026-11-24T05:30:00.000Z'
+  '2026-11-24T05:15:00.000Z'
  );
 });
 
@@ -94,11 +94,11 @@ test('startup catches up once when a fixed slot was missed',()=>{
  );
 });
 
-test('initial schedule uses the next UTC half-hour boundary and persisted times survive refreshes',()=>{
+test('initial schedule uses the next UTC 15-minute boundary and persisted times survive refreshes',()=>{
  const now=new Date('2026-11-24T05:01:00.000Z');
  assert.equal(
   getNextAutoSyncAt(now).toISOString(),
-  '2026-11-24T05:30:00.000Z'
+  '2026-11-24T05:15:00.000Z'
  );
  assert.equal(
   getNextAutoSyncAt(now,null,new Date('2026-11-24T06:00:00.000Z')).toISOString(),
@@ -106,23 +106,23 @@ test('initial schedule uses the next UTC half-hour boundary and persisted times 
  );
 });
 
-test('next slot after an exact boundary is the following half-hour',()=>{
+test('next slot after an exact boundary is the following 15-minute slot',()=>{
  assert.equal(
   getNextScheduledSyncAt(new Date('2026-11-24T05:30:00.000Z')).toISOString(),
-  '2026-11-24T06:00:00.000Z'
+  '2026-11-24T05:45:00.000Z'
  );
 });
 
-test('a UTC day contains 48 fixed scheduled sync slots',()=>{
- let cursor=new Date('2026-11-23T23:30:00.000Z');
+test('a UTC day contains 96 fixed scheduled sync slots',()=>{
+ let cursor=new Date('2026-11-23T23:45:00.000Z');
  const slots=[];
- for(let cycle=0;cycle<48;cycle++){
+ for(let cycle=0;cycle<96;cycle++){
   cursor=getNextScheduledSyncAt(cursor);
   slots.push(cursor.toISOString());
  }
- assert.equal(slots.length,48);
+ assert.equal(slots.length,96);
  assert.equal(slots[0],'2026-11-24T00:00:00.000Z');
- assert.equal(slots[47],'2026-11-24T23:30:00.000Z');
+ assert.equal(slots[95],'2026-11-24T23:45:00.000Z');
  assert.equal(
   getNextScheduledSyncAt(cursor).toISOString(),
   '2026-11-25T00:00:00.000Z'

@@ -33,7 +33,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
  const [duplicates,setDuplicates]=useState([]);
  const [duplicateModal,setDuplicateModal]=useState(false);
  const [manualRecipients,setManualRecipients]=useState([]);
- const [manualChannels,setManualChannels]=useState(['sms','email']);
+ const [manualChannels,setManualChannels]=useState(['email']);
  const [manualRecipientScope,setManualRecipientScope]=useState('all');
  const [manualNotificationScope,setManualNotificationScope]=useState('all');
  const [manualNotificationKeys,setManualNotificationKeys]=useState([]);
@@ -212,7 +212,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
      {manualRecipientScope==='selected'&&[...sms,...email].map(recipient=><label key={recipient._id}><input type="checkbox" checked={manualRecipients.includes(recipient._id)} onChange={e=>setManualRecipients(current=>e.target.checked?[...current,recipient._id]:current.filter(id=>id!==recipient._id))}/> {recipient.name} — {recipient.type==='sms'?mobileDigits(recipient.value):recipient.value}</label>)}
     </fieldset>
     <fieldset><legend>Channel</legend>
-     {['sms','email'].map(channel=><label key={channel}><input type="checkbox" checked={manualChannels.includes(channel)} onChange={e=>setManualChannels(current=>e.target.checked?[...current,channel]:current.filter(value=>value!==channel))}/> {channel==='sms'?'SMS':'Email'}</label>)}
+     <label><input type="checkbox" checked={manualChannels.includes('email')} onChange={e=>setManualChannels(e.target.checked?['email']:[])}/> Email</label>
     </fieldset>
     <fieldset><legend>Notifications</legend>
      <label><input type="radio" name="manual-notification-scope" checked={manualNotificationScope==='all'} onChange={()=>setManualNotificationScope('all')}/> All eligible notifications</label>

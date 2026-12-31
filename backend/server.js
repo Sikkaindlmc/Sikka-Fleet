@@ -221,12 +221,8 @@ app.get('/api/notification-settings/run-daily',async(req,res)=>{
  if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
  try{
   const dateKey=notificationService.indiaToday();
-  const sameDay=await notificationService.runSchedulerEvent(M,`same-day:${dateKey}`,'Auto - Same Day',dateKey,()=>notificationService.runSameDay(M));
-  const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(new Date())==='Monday';
-  const weekly=monday
-   ?await notificationService.runSchedulerEvent(M,`weekly:${dateKey}`,'Auto - Weekly',dateKey,()=>notificationService.runWeekly(M))
-   :{skipped:true,reason:'not Monday'};
-  res.json({sameDay,weekly});
+  const daily=await notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M));
+  res.json({daily});
  }catch(error){
   console.error('[notifications] Protected daily alert failed',error);
   res.status(500).json({error:'Notification run failed'});
@@ -239,11 +235,8 @@ app.get('/api/notification-settings/run-daily/preview',async(req,res)=>{
  const secret=authorization.replace(/^Bearer\s+/i,'')||String(req.get('x-cron-secret')||'');
  if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
  const now=new Date();
- const bellItems=await notificationService.collectBellNotifications(M,now);
- const sameDay=bellItems.filter(item=>item.kind!=='extended'&&item.remaining===0);
- const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(now)==='Monday';
- const weekly=monday?bellItems.filter(item=>item.kind!=='extended'&&item.remaining!==0&&item.remaining<=30):[];
- res.json({dryRun:true,sameDay,weekly,sameDayCount:sameDay.length,weeklyCount:weekly.length,scheduledDate:notificationService.indiaToday(now)});
+ const documents=await notificationService.collectDailyEmailDocuments(M,now);
+ res.json({dryRun:true,documents,count:documents.length,scheduledDate:notificationService.indiaToday(now)});
 });
 app.use('/api/notification-settings',createNotificationRouter({models:M,auth,requireNotificationSettings,audit}));
 async function logCronSyncSkip(at,reason){
@@ -757,7 +750,7 @@ async function getGpsSyncStatus(now=new Date()){
   schedulerMode:syncConfig?.schedulerMode||null,
   schedulerHeartbeatAt:syncConfig?.schedulerHeartbeatAt||null,
   lastAutoExecutionAt:syncConfig?.lastExecutionAt||lastAutoSync?.finishedAt||null,
-  syncIntervalMinutes:30,
+  syncIntervalMinutes:15,
   nextAutoSyncAt:!process.env.VERCEL&&localGpsSchedulerNextAt
    ?localGpsSchedulerNextAt
    :(persistedStatus?.lastSuccessfulSyncAt||lastSuccessfulSync?.finishedAt)
@@ -2670,14 +2663,12 @@ function startDailyJobs(){
   }catch(error){console.error('Sikka AI daily chat cleanup failed:',error)}
  },{timezone:'Asia/Kolkata'});
  cron.schedule('0 2 * * *',()=>historyRetention.cleanupHistory(M),{timezone:'Asia/Kolkata'});
- cron.schedule('0 9 * * *',async()=>{
+ cron.schedule('0 11 * * *',async()=>{
   try{
    const dateKey=notificationService.indiaToday();
-   await notificationService.runSchedulerEvent(M,`same-day:${dateKey}`,'Auto - Same Day',dateKey,()=>notificationService.runSameDay(M));
-   const monday=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',weekday:'long'}).format(new Date())==='Monday';
-   if(monday)await notificationService.runSchedulerEvent(M,`weekly:${dateKey}`,'Auto - Weekly',dateKey,()=>notificationService.runWeekly(M));
+   await notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M));
   }catch(error){
-   console.error('[notifications] 9 AM IST backend scheduler failed',error);
+   console.error('[notifications] 11 AM IST backend scheduler failed',error);
   }
  },{timezone:'Asia/Kolkata'});
 }
