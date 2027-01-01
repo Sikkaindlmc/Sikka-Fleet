@@ -16,12 +16,16 @@ import './chat.css';
 import './gps.css';
 import './error.css';
 import CctvPage from './CctvPage.jsx';
+import FleetOperationsPage,{DataPage} from './FleetOperationsPage.jsx';
 import {VehicleDocTab,DriverRegisterTab,NotificationBell} from './vehicleRegistryExtensions.jsx';
 import NotificationSettingsPage from './NotificationSettingsPage.jsx';
 import {normalizeVehicleRegistrationInput,validateVehicleRegistration,VEHICLE_REGISTRATION_ERROR} from './vehicleRegistration.js';
 import {getErrorMessage,isGpsSyncSuccessful,isRecordResponse,normalizeDashboardData} from './errorHandling.js';
 
-const API_BASE_URL=String(import.meta.env.VITE_API_BASE_URL||'/api').trim().replace(/\/+$/,'');
+const configuredApiBase=String(import.meta.env.VITE_API_BASE_URL||'').trim().replace(/\/+$/,'');
+const API_BASE_URL=configuredApiBase
+ ?(/\/api$/i.test(configuredApiBase)?configuredApiBase:`${configuredApiBase}/api`)
+ :'/api';
 axios.defaults.baseURL=API_BASE_URL;axios.defaults.withCredentials=true;
 let refreshPromise=null;
 function requestUrl(config){
@@ -101,9 +105,21 @@ const fmt24=(d)=>{
  const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
  return `${values.day}-${values.month}-${values.year} ${values.hour}:${values.minute}`;
 };
-function downloadExcel(headers,rows,fileName,sheetName='Report'){
+function downloadExcel(headers,rows,fileName,sheetName='Report',sheetOptions={}){
  const wb=XLSX.utils.book_new();
  const ws=XLSX.utils.aoa_to_sheet([headers,...rows.map(row=>row.map(value=>typeof value==='object'&&value!==null?'':String(value??'')))]);
+ if(Array.isArray(sheetOptions.columnWidths)){
+  ws['!cols']=sheetOptions.columnWidths.map(width=>({wch:width}));
+ }
+ if(Array.isArray(sheetOptions.wrapColumns)){
+  for(const columnIndex of sheetOptions.wrapColumns){
+   for(let rowIndex=1;rowIndex<=rows.length;rowIndex++){
+    const address=XLSX.utils.encode_cell({r:rowIndex,c:columnIndex});
+    if(!ws[address])continue;
+    ws[address].s={alignment:{wrapText:true,vertical:'top'}};
+   }
+  }
+ }
  XLSX.utils.book_append_sheet(wb,ws,sheetName);
  XLSX.writeFile(wb,fileName,{bookType:'biff8'});
 }
@@ -160,6 +176,17 @@ const formatPlanDeparture=value=>{
  if(!value)return 'Not set';
  const date=new Date(value);
  if(!Number.isFinite(date.getTime()))return 'Not set';
+ const parts=new Intl.DateTimeFormat('en-GB',{
+  timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',
+  hour:'2-digit',minute:'2-digit',hour12:true
+ }).formatToParts(date);
+ const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
+ return `${values.day}-${values.month}-${values.year} ${values.hour}:${values.minute} ${String(values.dayPeriod||'').toUpperCase()}`;
+};
+const formatPlanDepartureExcel=value=>{
+ if(!value)return '-';
+ const date=new Date(value);
+ if(!Number.isFinite(date.getTime()))return '-';
  const parts=new Intl.DateTimeFormat('en-GB',{
   timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric',
   hour:'2-digit',minute:'2-digit',hour12:true
@@ -423,20 +450,107 @@ const {user}=useAuth();if(!user)return <Navigate to="/login" replace/>;return ca
 }
 function NoAccess(){return <div className="empty-state"><X size={44}/><h2>No access</h2><p>You do not have permission to view this page.</p></div>}
 
+function RegistryHub({PlantsComponent,user}){
+ const [tab,setTab]=useState('plant');
+ if(tab==='plant'&&!canView(user,'plant'))return <>
+  <div className="fleet-tabs registry-hub-tabs">
+   <AnimatedButton variant="ghost" onClick={()=>setTab('plant')}>Plant</AnimatedButton>
+   <AnimatedButton variant="blue" onClick={()=>setTab('customers')}>Customers</AnimatedButton>
+  </div>
+  <NoAccess/>
+ </>;
+ return <>
+  <div className="fleet-tabs registry-hub-tabs">
+   <AnimatedButton variant={tab==='plant'?'blue':'ghost'} onClick={()=>setTab('plant')}>Plant</AnimatedButton>
+   <AnimatedButton variant={tab==='customers'?'blue':'ghost'} onClick={()=>setTab('customers')}>Customers</AnimatedButton>
+  </div>
+  {tab==='plant'?<PlantsComponent/>:<DataPage isAdmin={isAdminUser(user)} />}
+ </>
+}
+
+function MovableSikkaAi({openAssistant,visible}){
+ const [position,setPosition]=useState(null);
+ const positionRef=useRef(null);
+ const dragRef=useRef({dragging:false,moved:false,startX:0,startY:0,originX:0,originY:0,pointerId:null});
+ const buttonRef=useRef(null);
+ useEffect(()=>{positionRef.current=position},[position]);
+ useEffect(()=>{
+  if(!visible)return;
+  const size=()=>buttonRef.current?.getBoundingClientRect();
+  let stored=null;
+  try{stored=JSON.parse(localStorage.getItem('sikkaAiButtonPosition')||'null')}catch{}
+  const rect=size();
+  const width=rect?.width||68,height=rect?.height||68;
+  if(stored&&Number.isFinite(stored.x)&&Number.isFinite(stored.y)){
+   const restored={x:Math.max(8,Math.min(window.innerWidth-width-8,stored.x)),y:Math.max(8,Math.min(window.innerHeight-height-8,stored.y))};
+   positionRef.current=restored;setPosition(restored);
+  }else{
+   const restored={x:window.innerWidth-width-24,y:window.innerHeight-height-24};
+   positionRef.current=restored;setPosition(restored);
+  }
+ },[visible]);
+ useEffect(()=>{
+  const clamp=()=>setPosition(current=>{
+   if(!current)return current;
+   const rect=buttonRef.current?.getBoundingClientRect();
+   const width=rect?.width||68,height=rect?.height||68;
+   const next={x:Math.max(8,Math.min(window.innerWidth-width-8,current.x)),y:Math.max(8,Math.min(window.innerHeight-height-8,current.y))};
+   positionRef.current=next;
+   localStorage.setItem('sikkaAiButtonPosition',JSON.stringify(next));
+   return next;
+  });
+  window.addEventListener('resize',clamp);
+  return()=>window.removeEventListener('resize',clamp);
+ },[]);
+ const pointerDown=e=>{
+  if(e.button!==undefined&&e.button!==0)return;
+  const rect=buttonRef.current.getBoundingClientRect();
+  dragRef.current={dragging:true,moved:false,startX:e.clientX,startY:e.clientY,originX:rect.left,originY:rect.top,pointerId:e.pointerId};
+  buttonRef.current.setPointerCapture?.(e.pointerId);
+ };
+ const pointerMove=e=>{
+  const drag=dragRef.current;
+  if(!drag.dragging||drag.pointerId!==e.pointerId)return;
+  const dx=e.clientX-drag.startX,dy=e.clientY-drag.startY;
+  if(Math.abs(dx)+Math.abs(dy)>4)drag.moved=true;
+  if(!drag.moved)return;
+  const rect=buttonRef.current.getBoundingClientRect();
+  const next={x:Math.max(8,Math.min(window.innerWidth-rect.width-8,drag.originX+dx)),y:Math.max(8,Math.min(window.innerHeight-rect.height-8,drag.originY+dy))};
+  positionRef.current=next;
+  setPosition(next);
+ };
+ const pointerUp=e=>{
+  const drag=dragRef.current;
+  if(drag.pointerId!==e.pointerId)return;
+  if(drag.moved&&positionRef.current){
+   localStorage.setItem('sikkaAiButtonPosition',JSON.stringify(positionRef.current));
+  }
+  dragRef.current.dragging=false;
+  buttonRef.current.releasePointerCapture?.(e.pointerId);
+  window.setTimeout(()=>{dragRef.current.moved=false},0);
+ };
+ if(!visible)return null;
+ return <motion.button ref={buttonRef} whileHover={{scale:1.04}} whileTap={{scale:.96}} className="ai-fab movable-ai-fab"
+  style={position?{left:position.x,top:position.y,right:'auto',bottom:'auto'}:undefined}
+  onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp}
+  onClick={()=>{if(!dragRef.current.moved)openAssistant()}}><Bot/> Sikka AI</motion.button>
+}
+
 function Layout(){
  const {user,logout}=useAuth();const [drawer,setDrawer]=useState(false);const [ai,setAi]=useState(false);const [dark,setDark]=useState(false);const nav=useNavigate();const location=useLocation();
  useEffect(()=>{document.documentElement.dataset.theme=dark?'dark':'light'},[dark]);
- const links=[['Dashboard','/dashboard',LayoutDashboard,'dashboard'],['Vehicle Registry','/vehicles',Truck,'vehicleRegistry'],['Plant','/plants',Factory,'plant'],['GPS Track','/gps',MapPin,'gpsTrack'],['Report','/reports/live-history',BarChart3,'gpsTrack'],['CCTV','/cctv',Video,'cctv'],['Users','/users',Users,'users']];
+ const links=[['Dashboard','/dashboard',LayoutDashboard,'dashboard'],['Vehicle Registry','/vehicles',Truck,'vehicleRegistry'],['Registry Hub','/plants',Factory,'plant'],['Trip Board','/trip-board',Truck,null],['GPS Track','/gps',MapPin,'gpsTrack'],['Report','/reports/live-history',BarChart3,'gpsTrack'],['CCTV','/cctv',Video,'cctv'],['Users','/users',Users,'users']];
  return <div className={`app-shell ${location.pathname==='/dashboard'?'dashboard-shell':''}`}>
   <AnimatePresence>{drawer&&<motion.div className="drawer-backdrop" onClick={()=>setDrawer(false)} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}/>}</AnimatePresence>
   <aside className={`sidebar ${drawer?'open':''}`}><div className="brand"><img src="/logo.png"/><strong>SIKKA FLEET</strong><AnimatedButton variant="ghost" className="drawer-close" onClick={()=>setDrawer(false)}><X/></AnimatedButton></div>
    <nav>{links.map(([name,to,Icon,key])=>(key===null||canView(user,key))&&<NavLink key={name} to={to} name={name} icon={Icon} onClick={()=>setDrawer(false)}/>)}</nav>
   </aside>
-  <div className="workspace"><header className="topbar"><AnimatedButton variant="ghost" className="hamburger" onClick={()=>setDrawer(true)}><Menu/></AnimatedButton><div className="top-actions"><NotificationBell isAdmin={isAdminUser(user)} Modal={Modal} AnimatedButton={AnimatedButton} locationKey={location.pathname} hasVehicleRegistryView={canView(user,'vehicleRegistry')}/><AnimatedButton variant="ghost" onClick={()=>setDark(!dark)}>{dark?<Sun size={18}/>:<Moon size={18}/>}</AnimatedButton>{canView(user,'sikkaAi')&&<AnimatedButton variant="orange" onClick={()=>setAi(true)}><Bot size={18}/> Sikka AI</AnimatedButton>}<span className="user-name">{user?.fullName||user?.username||'User'}</span><AnimatedButton variant="red" onClick={logout}><LogOut size={18}/> Logout</AnimatedButton></div></header>
+  <div className="workspace"><header className="topbar"><AnimatedButton variant="ghost" className="hamburger" onClick={()=>setDrawer(true)}><Menu/></AnimatedButton><div className="top-actions"><NotificationBell isAdmin={isAdminUser(user)} Modal={Modal} AnimatedButton={AnimatedButton} locationKey={location.pathname} hasVehicleRegistryView={canView(user,'vehicleRegistry')}/><AnimatedButton variant="ghost" onClick={()=>setDark(!dark)}>{dark?<Sun size={18}/>:<Moon size={18}/>}</AnimatedButton><span className="user-name">{user?.fullName||user?.username||'User'}</span><AnimatedButton variant="red" onClick={logout}><LogOut size={18}/> Logout</AnimatedButton></div></header>
    <main className="content"><AnimatePresence mode="wait"><motion.div key={location.pathname} initial={{opacity:0,x:18}} animate={{opacity:1,x:0}} exit={{opacity:0,x:-18}} transition={{duration:.22}}><Routes>
     <Route path="/dashboard" element={<RoutedPage><Guard permission="dashboard"><Dashboard/></Guard></RoutedPage>}/>
     <Route path="/vehicles" element={<RoutedPage><Guard permission="vehicleRegistry"><Vehicles/></Guard></RoutedPage>}/>
-    <Route path="/plants" element={<RoutedPage><Guard permission="plant"><Plants/></Guard></RoutedPage>}/>
+    <Route path="/plants" element={<RoutedPage><RegistryHub PlantsComponent={Plants} user={user}/></RoutedPage>}/>
+    <Route path="/trip-board" element={<RoutedPage><FleetOperationsPage initialPage="trip-board" isAdmin={isAdminUser(user)}/></RoutedPage>}/>
     <Route path="/gps" element={<RoutedPage><Guard permission="gpsTrack"><Gps/></Guard></RoutedPage>}/>
     <Route path="/reports/live-history" element={<RoutedPage><Guard permission="gpsTrack"><LiveHistory/></Guard></RoutedPage>}/>
     <Route path="/cctv" element={<RoutedPage><Guard permission="cctv"><CctvPage/></Guard></RoutedPage>}/>
@@ -445,7 +559,7 @@ function Layout(){
    </Routes></motion.div></AnimatePresence></main>
    <footer className="app-attribution">Postal-code data from <a href="https://www.geonames.org/" target="_blank" rel="noreferrer">GeoNames</a>, licensed under <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a>.</footer>
   </div>
-  {canView(user,'sikkaAi')&&<motion.button whileHover={{scale:1.06}} whileTap={{scale:.94}} className="ai-fab" onClick={()=>setAi(true)}><Bot/> Sikka AI</motion.button>}
+  <MovableSikkaAi visible={canView(user,'sikkaAi')} openAssistant={()=>setAi(true)}/>
   <AIChat open={ai} onClose={()=>setAi(false)}/>
  </div>
 }
@@ -647,7 +761,7 @@ function Dashboard(){
   ...(canTrack?[<AnimatedButton key={r.vehicleId} variant="blue" disabled={r.noGpsData} onClick={()=>trackNow(r.vehicleId)}>Track Now</AnimatedButton>]:[])];
  })}/>
  </></Modal>
- <Modal open={!!planDetails} onClose={()=>setPlanDetails(null)} title="Latest Plan Details" size="sm"><dl className="plan-details"><dt>Plan Type</dt><dd>{planDetails?.planType||'-'}</dd><dt>Expected Departure</dt><dd>{formatPlanDeparture(planDetails?.expectedDeparture)}</dd><dt>Created By</dt><dd>{planDetails?.createdByDisplayName||'Unavailable'}</dd><dt>Remarks</dt><dd className="plan-details-remarks">{planDetails?.remarks||'-'}</dd></dl><div className="modal-actions"><AnimatedButton variant="green" onClick={()=>setPlanDetails(null)}>Close</AnimatedButton></div></Modal>
+ <Modal open={!!planDetails} onClose={()=>setPlanDetails(null)} title="Latest Plan Details" size="sm"><dl className="plan-details"><dt>Plan Type</dt><dd>{planDetails?.planType||'-'}</dd><dt>Expected Departure</dt><dd>{planDetails?.expectedDeparture?formatPlanDeparture(planDetails.expectedDeparture):'-'}</dd><dt>Created By</dt><dd>{planDetails?.createdByDisplayName||planDetails?.createdByName||'-'}</dd><dt>Remarks</dt><dd className="plan-details-remarks">{planDetails?.remarks||'-'}</dd></dl><div className="modal-actions"><AnimatedButton variant="green" onClick={()=>setPlanDetails(null)}>Close</AnimatedButton></div></Modal>
  <Modal open={!!planModal} onClose={()=>setPlanModal(null)} title={`${planModal?.planId?'Edit':'Plan'} - ${planModal?.vehicleNumber||''}`} disableClose={planSaving}><div className="form-grid"><label>Plan Type<select value={plan.planType} onChange={e=>setPlan({...plan,planType:e.target.value})}>{['Loading','Unloading','Maintenance','Waiting','Other'].map(v=><option key={v}>{v}</option>)}</select></label><label>Expected Departure (Asia/Kolkata)<input type="datetime-local" value={plan.expectedDeparture} onChange={e=>setPlan({...plan,expectedDeparture:e.target.value})}/></label><label className="span-2">Remarks<textarea value={plan.remarks} onChange={e=>setPlan({...plan,remarks:e.target.value})}/></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setPlanModal(null)} disabled={planSaving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={planSaving} onClick={savePlan}>{planModal?.planId?'Update Plan':'Save Plan'}</AnimatedButton></div></Modal>
  </>
 }
@@ -674,17 +788,22 @@ function PlantPopup({plant,onPlan,canPlan,canTrack,onTrack,plansVersion,onViewPl
  if(!plant)return null;
  return <>
   <div className="document-toolbar"><div className="search-box"><Search/><input placeholder="Search vehicle" value={search} onChange={event=>setSearch(event.target.value.toUpperCase())}/></div><AnimatedButton variant="ghost" onClick={()=>downloadExcel(
-   ['Vehicle Number','Entry Time','Stay Hours','GPS time','GPS data','Current Location','Latest Plan',...(canTrack?['Track Now']:[]),...(canPlan?['Plan']:[])],
+   ['Vehicle Number','Entry Time','Stay Hours','GPS time','GPS data','Current Location','Plan Type','Expected Departure','Created By','Remarks',...(canTrack?['Track Now']:[]),...(canPlan?['Plan']:[])],
    allRows.map(row=>{
     const resolved=locationBatch.items[row.vehicleId];
+    const plan=latestPlans[`${plant._id}:${row.vehicleNumber||''}`];
     return [row.vehicleNumber||'N/A',fmt24(row.entryTime),row.stayHours==null?'N/A':`${row.stayHours} h ${row.stayMinutes} m`,fmt24(row.gpsTime),
      row.noGpsData?'No GPS data':row.stale?'Stale':'Live',
      row.noGpsData?'No GPS data':resolved?.location||row.location,
-     latestPlans[`${plant._id}:${row.vehicleNumber||''}`]?.planType||'-',
+     plan?.planType||'-',
+     plan?.expectedDeparture?formatPlanDepartureExcel(plan.expectedDeparture):'-',
+     plan?.createdByDisplayName||plan?.createdByName||'-',
+     plan?.remarks||'-',
      ...(canTrack?['Available']:[]),...(canPlan?['Plan']:[])];
    }),
    `${String(plant.plant||'Plant').replace(/\s+/g,'_')}_Vehicles_${new Date().toISOString().slice(0,10)}.xls`,
-   String(plant.plant||'Plant')
+   String(plant.plant||'Plant'),
+   {columnWidths:[18,22,14,20,16,32,16,24,22,40,...(canTrack?[14]:[]),...(canPlan?[12]:[])],wrapColumns:[9]}
   )} aria-label="Download Excel"><Download/> Download</AnimatedButton></div>
   <Table
    headers={['Vehicle Number','Entry Time','Stay Hours','GPS time','GPS data','Current Location','Latest Plan',...(canTrack?['']:[]),...(canPlan?['']:[])]}
@@ -946,7 +1065,7 @@ function Plants(){
  if(pageLoading)return <Skeleton/>;
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
  return <>
-  <div className="page-head"><div><p className="eyebrow">Locations</p><h1>Plant History</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add Plant</AnimatedButton>}</div>
+  <div className="page-head"><div><p className="eyebrow">Registry Hub</p><h1>Plant</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add Plant</AnimatedButton>}</div>
   <Table headers={['Plant ID','Plant Name','Address','Longitude','Latitude','Radius in Meter','Vehicles Inside','Status',...(canManage?['Actions']:[])]} rows={items.map(plant=>[
    plant.plantId||'-',plant.name,plant.address||'-',plant.lng,plant.lat,plant.radius,
    plant.vehicles?.length?plant.vehicles.map(vehicle=><div key={vehicle.vehicleNumber}>{vehicle.vehicleNumber} · {vehicle.stayHours??0} h {vehicle.stayMinutes??0} m</div>):'No vehicles inside',
@@ -1887,7 +2006,7 @@ function UsersPage(){
    {(isAdmin||canView(user,'users'))&&<AnimatedButton variant={tab==='users'?'blue':'ghost'} onClick={()=>setTab('users')}>Users</AnimatedButton>}
    {canUseNotifications&&<AnimatedButton variant={tab==='notifications'?'blue':'ghost'} onClick={()=>setTab('notifications')}>Notification Settings</AnimatedButton>}
   </div>
-  {tab==='notifications'?<NotificationSettingsPage Modal={Modal} AnimatedButton={AnimatedButton} Table={Table}/>:<>
+  {tab==='notifications'?<NotificationSettingsPage Modal={Modal} AnimatedButton={AnimatedButton} Table={Table} isAdmin={isAdmin}/>:<>
   <Table headers={['Full Name','Username','Status','Last login','Recent history','Permissions',...(canManage?['']:[])]} rows={items.map(u=>[
    u.fullName,u.username,<span className={`badge ${u.active?'active':'inactive'}`}>{u.active?'Active':'Inactive'}</span>,formatUserActivity(u.lastLogin),
    formatUserActivity(u.lastSeenAt),

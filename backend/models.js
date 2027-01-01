@@ -62,6 +62,49 @@ const plantSchema=new mongoose.Schema({
 plantSchema.index({code:1},{unique:true,sparse:true});
 plantSchema.index({plantId:1},{unique:true,sparse:true});
 
+const customerSchema=new mongoose.Schema({
+ plantCodes:[{type:String,trim:true,uppercase:true}],
+ customerCode:{type:String,required:true,trim:true,uppercase:true},
+ customerCodeNormalized:{type:String,required:true,trim:true,lowercase:true,index:true},
+ customerName:{type:String,required:true,trim:true},
+ address:{type:String,trim:true},city:{type:String,required:true,trim:true},
+ postalCode:{type:String,required:true,trim:true},mobile:{type:String,trim:true},
+ gstin:{type:String,trim:true,uppercase:true},pan:{type:String,trim:true,uppercase:true},
+ state:{type:String,trim:true},latitude:Number,longitude:Number,
+ active:{type:Boolean,default:true},
+ createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},updatedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'}
+},{timestamps:true});
+customerSchema.index({customerCode:1},{unique:true});
+customerSchema.index({customerCodeNormalized:1},{unique:true});
+customerSchema.pre('validate',function(){
+ this.customerCode=String(this.customerCode||'').trim().toUpperCase();
+ this.customerCodeNormalized=this.customerCode.toLowerCase();
+});
+
+const deliveryOrderSchema=new mongoose.Schema({
+ number:{type:String,required:true,trim:true},
+ dateTime:{type:Date,required:true}
+},{_id:false});
+
+const tripSchema=new mongoose.Schema({
+ tripId:{type:String,required:true,unique:true,trim:true,uppercase:true},
+ tripDateTime:{type:Date,required:true,default:Date.now},
+ loadPlants:[{type:String,trim:true}],
+ billToParty:{type:String,trim:true},shipToParty:{type:String,trim:true},
+ city:{type:String,trim:true},postalCode:{type:String,trim:true},
+ vehicleNumber:{type:String,trim:true},driverName:{type:String,trim:true},mobile:{type:String,trim:true},
+ deliveryOrders:{type:[deliveryOrderSchema],default:[]},
+ cnNumber:{type:String,trim:true},cnDate:{type:Date},
+ loadQuantity:{type:Number,default:0},loadWeight:{type:Number,default:0},
+ invoiceNumber:{type:String,trim:true},invoiceDate:{type:Date},
+ ewaybillNumber:{type:String,trim:true},ewaybillExpiry:{type:Date},assignOdometer:{type:Number},
+ status:{type:String,enum:['Assign Trip','Load Status','Transit Status','Delivery Status','Return Plant','e-POD','Closed Trip'],default:'Assign Trip'},
+ loadCompleteDateTime:{type:Date},outDateTime:{type:Date},customerReportDateTime:{type:Date},
+ deliveredDateTime:{type:Date},plantReportDateTime:{type:Date},tripEndOdometer:{type:Number},
+ deliveredQuantity:{type:Number},podShortExcess:{type:Number},podReason:{type:String,trim:true},
+ createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'},updatedBy:{type:mongoose.Schema.Types.ObjectId,ref:'User'}
+},{timestamps:true});
+
 const liveSchema=new mongoose.Schema({
  vehicleNumber:{type:String,required:true,unique:true},
  normalizedVehicleNumber:{type:String,required:true},lat:Number,lng:Number,speed:mongoose.Schema.Types.Mixed,
@@ -397,7 +440,7 @@ notificationEventSchema.index({targetType:1,targetId:1,certificateType:1,created
 
 const notificationRecipientSchema=new mongoose.Schema({
  name:{type:String,required:true,trim:true},
- type:{type:String,enum:['sms','email'],required:true,index:true},
+ type:{type:String,enum:['email'],required:true,index:true},
  value:{type:String,required:true,trim:true,index:true},
  enabled:{type:Boolean,default:true,index:true}
 },{timestamps:true,collection:'notification_recipients'});
@@ -411,7 +454,7 @@ notificationRecipientSchema.index(
 );
 
 const notificationDeliverySchema=new mongoose.Schema({
- channel:{type:String,enum:['sms','email'],required:true,index:true},
+ channel:{type:String,enum:['email'],required:true,index:true},
  recipientId:{type:mongoose.Schema.Types.ObjectId,ref:'NotificationRecipient',default:null},
  recipientName:{type:String,default:''},
  recipientValue:{type:String,required:true,index:true},
@@ -425,7 +468,6 @@ const notificationDeliverySchema=new mongoose.Schema({
  message:{type:String,default:''},
  error:{type:String,default:''},
  providerMessageId:{type:String,default:''},
- smsCount:{type:Number,default:0},
  sentAt:{type:Date,default:null},
  createdBy:{type:mongoose.Schema.Types.ObjectId,ref:'User',default:null},
  createdByName:{type:String,default:''}
@@ -445,7 +487,10 @@ const notificationSchedulerRunSchema=new mongoose.Schema({
 
 module.exports={
  User:mongoose.model('User',userSchema),Vehicle:mongoose.model('Vehicle',vehicleSchema),
- Plant:mongoose.model('Plant',plantSchema),VehicleLiveStatus:mongoose.model('VehicleLiveStatus',liveSchema),
+ Plant:mongoose.model('Plant',plantSchema),
+ Customer:mongoose.model('Customer',customerSchema),
+ Trip:mongoose.model('Trip',tripSchema),
+ VehicleLiveStatus:mongoose.model('VehicleLiveStatus',liveSchema),
  VehicleLocationHistory:mongoose.model('VehicleLocationHistory',historySchema),
  VehiclePlantStay:mongoose.model('VehiclePlantStay',staySchema),VehiclePlan:mongoose.model('VehiclePlan',planSchema),
  GpsProviderStatus:mongoose.model('GpsProviderStatus',providerStatusSchema),

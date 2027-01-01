@@ -1,6 +1,5 @@
 'use strict';
 
-const axios=require('axios');
 const nodemailer=require('nodemailer');
 
 const VEHICLE_FIELDS={
@@ -36,22 +35,6 @@ function remainingDays(validTo,now=new Date()){
  return Math.round((toUtc-todayUtc)/86400000);
 }
 
-function normalizeMobile(value){
- let mobile=String(value||'').trim().replace(/[^\d+]/g,'');
- if(mobile.startsWith('+'))return mobile;
- const digits=mobile.replace(/\D/g,'');
- if(digits.length===10)return `+91${digits}`;
- if(digits.length===12&&digits.startsWith('91'))return `+${digits}`;
- return mobile;
-}
-
-function normalizeRecipientMobile(value){
- let digits=String(value||'').replace(/\D/g,'');
- if(digits.startsWith('91')&&digits.length===12)digits=digits.slice(2);
- else if(digits.startsWith('0')&&digits.length===11)digits=digits.slice(1);
- return /^[6-9]\d{9}$/.test(digits)?`+91${digits}`:null;
-}
-
 function normalizeRecipientEmail(value){
  return String(value||'').replace(/\s/g,'').trim().toLowerCase();
 }
@@ -66,7 +49,7 @@ async function collectDocuments(models,now=new Date()){
   for(const [field,label] of Object.entries(VEHICLE_FIELDS)){
    const validTo=vehicle[field]?.validTo;
    const remaining=remainingDays(validTo,now);
-   if(remaining!==null&&remaining>=0&&remaining<=30){
+   if(remaining!==null&&remaining>=-3650&&remaining<=30){
     documents.push({
      documentKey:`vehicle:${vehicle._id}:${field}:${String(validTo)}`,
      targetType:'vehicle',targetName:vehicle.vehicleNumber,
@@ -81,7 +64,7 @@ async function collectDocuments(models,now=new Date()){
   for(const [field,label] of Object.entries(DRIVER_FIELDS)){
    const validTo=driver[field]?.validTo;
    const remaining=remainingDays(validTo,now);
-   if(remaining!==null&&remaining>=0&&remaining<=30){
+   if(remaining!==null&&remaining>=-3650&&remaining<=30){
     documents.push({
      documentKey:`driver:${driver._id}:${field}:${String(validTo)}`,
      targetType:'driver',targetName:driver.fullName,
@@ -151,47 +134,6 @@ function createSmtpTransport(){
  });
 }
 
-async function sendTextBeeSms(recipient,message){
- const apiKey=String(process.env.TEXTBEE_API_KEY||'').trim();
- if(!apiKey)throw new Error('TEXTBEE_API_KEY is missing');
- const baseUrl=String(process.env.TEXTBEE_BASE_URL||'https://api.textbee.dev/api/v1').replace(/\/+$/,'');
- const body={recipients:[normalizeMobile(recipient)],message};
- if(process.env.TEXTBEE_DEVICE_ID)body.deviceId=process.env.TEXTBEE_DEVICE_ID.trim();
- const response=await axios.post(`${baseUrl}/gateway/send-sms`,body,{
-  headers:{'x-api-key':apiKey,'Content-Type':'application/json','User-Agent':'Sikka-Fleet-Backend'}
- });
- return response.data?.data?.smsBatchId||response.data?.smsBatchId||'';
-}
-
-function smsSummary(documents){
- const start=Number(arguments[1])||1;
- const lines=documents.map((doc,index)=>{
-  const text=doc.displayMessage||notificationLine(doc);
-  return `${start+index}. ${text}`;
- });
- return `Sikka Fleet Document Alert\n${lines.join('\n')}`;
-}
-
-function splitSmsDocuments(documents){
- const chunks=[];let chunk=[];
- let length=0;
- for(let index=0;index<documents.length;index++){
-  const doc=documents[index];
-  const line=`${index+1}. ${doc.displayMessage||notificationLine(doc)}`;
-  const header='Sikka Fleet Document Alert\n';
-  const projected=header+(chunk.length?chunk.map((item,itemIndex)=>{
-    const globalIndex=documents.indexOf(item)+1;
-    return `${globalIndex}. ${item.displayMessage||notificationLine(item)}`;
-   }).join('\n')+'\n':'')+line;
-  if(chunk.length&&projected.length>160){
-   chunks.push(chunk);chunk=[];length=0;
-  }
-  chunk.push(doc);length+=line.length;
- }
- if(chunk.length)chunks.push(chunk);
- return chunks;
-}
-
 function emailRows(documents){
  return documents.map(doc=>`<tr><td colspan="4">${escapeHtml(doc.displayMessage||notificationLine(doc))}</td></tr>`).join('');
 }
@@ -200,27 +142,16 @@ function escapeHtml(value){
  return String(value||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
 }
 
-async function countMonthlySms(models){
- const now=new Date();
- const start=new Date(now.getFullYear(),now.getMonth(),1);
- const deliveries=await models.NotificationDelivery.find({
-  channel:'sms',status:'sent',createdAt:{$gte:start}
- }).select('smsCount').lean();
- return deliveries.reduce((sum,row)=>sum+Math.max(1,Number(row.smsCount)||0),0);
-}
-
 async function deliverySentToday(models,channel,recipientValue,deduceKey,dateKey){
+ if(!models.NotificationDelivery?.exists)return false;
  return models.NotificationDelivery.exists({
   channel,recipientValue,dedupeKey:deduceKey,dateKey,status:'sent'
  });
 }
 
 async function record(models,row){
+ if(!models.NotificationDelivery?.create)return null;
  return models.NotificationDelivery.create(row);
-}
-
-async function sendSmsForDocuments(){
- return {skipped:true,sent:0,failed:0,smsCount:0,disabled:true};
 }
 
 async function sendEmailForDocuments(models,recipient,documents,kind='alert',dedupeSuffix='',createdBy=null,createdByName=''){
@@ -249,14 +180,14 @@ async function sendEmailForDocuments(models,recipient,documents,kind='alert',ded
   await record(models,{
    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
    kind,dateKey,scheduledDate:dateKey,notificationType,dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'sent',
-   message:subject,providerMessageId:String(result.messageId||''),smsCount:0,sentAt:new Date(),createdBy,createdByName
+   message:subject,providerMessageId:String(result.messageId||''),sentAt:new Date(),createdBy,createdByName
   });
   return {sent:1,failed:0};
  }catch(error){
   await record(models,{
    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
    kind,dateKey,scheduledDate:dateKey,notificationType,dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
-   message:subject,error:String(error.message||error),smsCount:0,createdBy,createdByName
+   message:subject,error:String(error.message||error),createdBy,createdByName
   });
   return {sent:0,failed:1,error:String(error.message||error)};
  }
@@ -336,56 +267,68 @@ async function collectDailyEmailDocuments(models,now=new Date(),since=null){
 }
 
 function buildDailyEmailHtml(documents){
- const rows=documents.map(doc=>`<tr><td>${escapeHtml(doc.targetName)}</td><td>${escapeHtml(doc.documentType)}</td><td>${escapeHtml(indiaDateLabel(doc.validTo))}</td><td>${escapeHtml(doc.status)}</td></tr>`).join('');
- return `<h2>Sikka Fleet - Daily Document Notification</h2><table border="1" cellpadding="8" cellspacing="0"><thead><tr><th>Vehicle Number</th><th>Document Type</th><th>Expiry Date</th><th>Status</th></tr></thead><tbody>${rows}</tbody></table>`;
+ if(!documents.length)return '<h2>Sikka Fleet - Document Notifications</h2><p>No pending document notifications</p>';
+ const groups=[
+  {label:'Expired',items:documents.filter(doc=>Number(doc.remaining)<0)},
+  {label:'Expiring today',items:documents.filter(doc=>Number(doc.remaining)==0)},
+  {label:'Within 15 days',items:documents.filter(doc=>Number(doc.remaining)>=1&&Number(doc.remaining)<=15)},
+  {label:'16 to 30 days',items:documents.filter(doc=>Number(doc.remaining)>=16&&Number(doc.remaining)<=30)}
+ ].filter(group=>group.items.length);
+ return `<h2>Sikka Fleet - Document Notifications</h2>${groups.map(group=>`<h3>${group.label}</h3><table border="1" cellpadding="8" cellspacing="0"><thead><tr><th>Vehicle Number</th><th>Document Type</th><th>Expiry Date</th><th>Remaining Days</th></tr></thead><tbody>${group.items.map(doc=>`<tr><td>${escapeHtml(doc.targetName)}</td><td>${escapeHtml(doc.documentType)}</td><td>${escapeHtml(indiaDateLabel(doc.validTo))}</td><td>${doc.remaining}</td></tr>`).join('')}</tbody></table>`).join('')}`;
 }
 
 async function runDailyEmail(models,options={}){
  const now=options.now||new Date();
  const documents=await collectDailyEmailDocuments(models,now,options.since||null);
- if(!documents.length){
-  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:0,skipped:true};
- }
  const recipients=await models.NotificationRecipient.find({enabled:true,type:'email'}).lean();
  if(!recipients.length){
-  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:documents.length};
+  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:documents.length,scheduledDate:indiaToday(now)};
  }
  const dateKey=indiaToday(now);
  const transport=createSmtpTransport();
- const subject=`Sikka Fleet - Daily Document Notification (${documents.length} document${documents.length===1?'':'s'})`;
+ const subject=`Sikka Fleet - Document Notifications - ${indiaDateLabel(now).replace(/-/g,'-')} (Total: ${documents.length})`;
  const html=buildDailyEmailHtml(documents);
  const dedupeKey=`Auto - Daily:${dateKey}:${documents.map(doc=>`${doc.documentKey}:${doc.status}`).sort().join('|')}`;
  let sentEmail=0,failedEmail=0;
  for(const recipient of recipients){
   if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey))continue;
-  if(!transport){
-   failedEmail++;
-   await record(models,{
-    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-    kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
-    dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
-    message:subject,error:'SMTP is not configured',smsCount:0
-   });
-   continue;
-  }
-  try{
-   const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
-   await record(models,{
-    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-    kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
-    dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'sent',
-    message:subject,providerMessageId:String(result.messageId||''),smsCount:0,sentAt:now
-   });
-   sentEmail++;
-  }catch(error){
-   await record(models,{
-    channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-    kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
-    dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
-    message:subject,error:String(error.message||error),smsCount:0
-   });
-   failedEmail++;
-  }
+  const failedAttempts=models.NotificationDelivery?.countDocuments
+   ?await models.NotificationDelivery.countDocuments({channel:'email',recipientValue:recipient.value,dedupeKey,dateKey,status:'failed'})
+   :0;
+  if(failedAttempts>=3)continue;
+  const attempt=async(attemptNumber)=>{
+   if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey))return;
+   if(!transport){
+    await record(models,{
+     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+     kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+     dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
+     message:subject,error:'SMTP is not configured'
+    });
+     if(attemptNumber<3){const retryTimer=setTimeout(()=>attempt(attemptNumber+1),10*60*1000);retryTimer.unref?.();}
+    return;
+   }
+   try{
+    const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
+    await record(models,{
+     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+     kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+     dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'sent',
+     message:subject,providerMessageId:String(result.messageId||''),sentAt:new Date()
+    });
+    sentEmail++;
+   }catch(error){
+    await record(models,{
+     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+     kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+     dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
+     message:subject,error:String(error.message||error)
+    });
+    failedEmail++;
+    if(attemptNumber<3){const retryTimer=setTimeout(()=>attempt(attemptNumber+1),10*60*1000);retryTimer.unref?.();}
+   }
+  };
+  await attempt(failedAttempts+1);
  }
  return {sentSms:0,failedSms:0,sentEmail,failedEmail,documents:documents.length};
 }
@@ -442,7 +385,10 @@ async function runWeekly(models,now=new Date(),options={}){
  async function runSchedulerEvent(models,eventKey,kind,scheduledDate,runner){
   if(!models.NotificationSchedulerRun)return runner();
   const existing=await models.NotificationSchedulerRun.findOne({eventKey}).lean();
-  if(existing?.status==='completed')return {skipped:true,reason:'already completed'};
+   if(existing?.status==='completed'){
+    const result=await runner();
+    return {...result,skipped:true,reason:'already completed'};
+   }
   if(existing?.status==='running')return {skipped:true,reason:'already running'};
   const locked=await models.NotificationSchedulerRun.findOneAndUpdate(
    {eventKey},
@@ -511,7 +457,7 @@ async function runWeekly(models,now=new Date(),options={}){
     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
     kind:'Auto - Renewed',dateKey,scheduledDate:dateKey,notificationType:'renewed',
     dedupeKey,documentKeys:validRows.map(row=>row.documentKey),status:'sent',
-    message:subject,providerMessageId:String(result.messageId||''),smsCount:0,sentAt:new Date(),
+    message:subject,providerMessageId:String(result.messageId||''),sentAt:new Date(),
     createdBy,createdByName:typeof createdBy==='object'?createdBy.name:''
    });
    sentEmail++;
@@ -520,7 +466,7 @@ async function runWeekly(models,now=new Date(),options={}){
     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
     kind:'Auto - Renewed',dateKey,scheduledDate:dateKey,notificationType:'renewed',
     dedupeKey,documentKeys:validRows.map(row=>row.documentKey),status:'failed',
-    message:subject,error:String(error.message||error),smsCount:0,createdBy,
+    message:subject,error:String(error.message||error),createdBy,
     createdByName:typeof createdBy==='object'?createdBy.name:''
    });
    failedEmail++;
@@ -530,8 +476,7 @@ async function runWeekly(models,now=new Date(),options={}){
 }
 
 module.exports={
- collectDocuments,collectDailyEmailDocuments,buildDailyEmailHtml,indiaToday,remainingDays,normalizeMobile,normalizeRecipientMobile,normalizeRecipientEmail,
- runDaily,runDailyEmail,runSameDay,runWeekly,runSchedulerEvent,sendRenewed,sendSmsForDocuments,sendEmailForDocuments,
- collectBellNotifications,splitSmsDocuments,
- smsSummary,emailRows,buildRenewalPreview,sendTextBeeSms,createSmtpTransport
+ collectDocuments,collectDailyEmailDocuments,buildDailyEmailHtml,indiaToday,remainingDays,normalizeRecipientEmail,
+ runDaily,runDailyEmail,runSameDay,runWeekly,runSchedulerEvent,sendRenewed,sendEmailForDocuments,
+ collectBellNotifications,emailRows,buildRenewalPreview,createSmtpTransport
 };

@@ -64,3 +64,25 @@ services:
         sync: false
       - key: GEOAPIFY_REVERSE_URL
         sync: false
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: PUBLIC_BACKEND_URL
+        sync: false
+  - type: cron
+    name: sikka-fleet-daily-document-notifications
+    runtime: node
+    schedule: "30 5 * * *"
+    rootDir: backend
+    buildCommand: npm install
+    startCommand: node scripts/runDailyNotificationCron.js
+    envVars:
+      - key: CRON_SECRET
+        sync: false
+      - key: PUBLIC_BACKEND_URL
+        sync: false

@@ -2,8 +2,9 @@
 
 const express=require('express');
 const {
- collectDocuments,collectDailyEmailDocuments,collectBellNotifications,splitSmsDocuments,indiaToday,remainingDays,normalizeMobile,
- normalizeRecipientMobile,normalizeRecipientEmail,runDailyEmail,runSchedulerEvent,buildRenewalPreview,sendEmailForDocuments,createSmtpTransport
+ collectDocuments,collectDailyEmailDocuments,collectBellNotifications,indiaToday,remainingDays,
+ normalizeRecipientEmail,runDailyEmail,runSchedulerEvent,buildRenewalPreview,sendEmailForDocuments,createSmtpTransport,
+ buildDailyEmailHtml
 }=require('../services/notificationService');
 
 function validEmail(value){
@@ -22,15 +23,15 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
 
  router.get('/duplicates',async(_req,res)=>{
   const items=await models.NotificationRecipient.find({}).sort({type:1,value:1,createdAt:1}).lean();
-  const groups={sms:new Map(),email:new Map()};
+  const groups={email:new Map()};
   for(const item of items){
-   const value=item.type==='sms'?normalizeRecipientMobile(item.value):normalizeRecipientEmail(item.value);
+   if(item.type!=='email')continue;
+   const value=normalizeRecipientEmail(item.value);
    if(!value)continue;
-   if(!groups[item.type].has(value))groups[item.type].set(value,[]);
-   groups[item.type].get(value).push(item);
+   if(!groups.email.has(value))groups.email.set(value,[]);
+   groups.email.get(value).push(item);
   }
   const duplicates=[
-   ...[...groups.sms.entries()].filter(([,rows])=>rows.length>1).map(([value,rows])=>({type:'sms',value,ids:rows.map(row=>row._id),names:rows.map(row=>row.name)})),
    ...[...groups.email.entries()].filter(([,rows])=>rows.length>1).map(([value,rows])=>({type:'email',value,ids:rows.map(row=>row._id),names:rows.map(row=>row.name)}))
   ];
   res.json({items:duplicates});
@@ -43,7 +44,8 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const duplicates=await models.NotificationRecipient.find({}).lean();
   const groups=new Map();
   for(const item of duplicates){
-   const value=item.type==='sms'?normalizeRecipientMobile(item.value):normalizeRecipientEmail(item.value);
+    if(item.type!=='email')continue;
+    const value=normalizeRecipientEmail(item.value);
    if(!value)continue;
    const key=`${item.type}:${value}`;
    if(!groups.has(key))groups.set(key,[]);
@@ -69,17 +71,11 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const name=String(req.body.name||'').trim();
   let value=String(req.body.value||'').trim();
   if(!name)return res.status(400).json({error:'Name is required'});
-  if(type==='sms'){
-   value=normalizeRecipientMobile(value);
-   if(!value)return res.status(400).json({error:'Mobile number must be exactly 10 digits and start with 6, 7, 8 or 9'});
-  }
-  if(type==='email'){
+   if(type!=='email')return res.status(400).json({error:'Only email recipients are supported'});
    value=normalizeRecipientEmail(value);
    if(!validEmail(value))return res.status(400).json({error:'Enter a valid email address'});
-  }
-  if(!['sms','email'].includes(type))return res.status(400).json({error:'Recipient type is invalid'});
   const duplicate=await models.NotificationRecipient.findOne({type,value}).lean();
-  if(duplicate)return res.status(409).json({error:type==='sms'?'This mobile number is already added':'This email is already added'});
+  if(duplicate)return res.status(409).json({error:'This email is already added'});
   try{
    const item=await models.NotificationRecipient.create({name,type,value,enabled:req.body.enabled!==false});
    await audit('add_notification_recipient',req.user.sub,{type,name,value},req);
@@ -88,7 +84,7 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
    console.error('[notification recipient] Add failed',{
     code:error?.code,name:error?.name,message:error?.message
    });
-   if(error?.code===11000)return res.status(409).json({error:type==='sms'?'This mobile number is already added':'This email is already added'});
+   if(error?.code===11000)return res.status(409).json({error:'This email is already added'});
    if(error?.name==='ValidationError')return res.status(400).json({error:error.message});
    return res.status(500).json({error:`Could not save recipient: ${error?.message||'Database error'}`});
   }
@@ -97,6 +93,7 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
  router.put('/recipients/:id',async(req,res)=>{
   const item=await models.NotificationRecipient.findById(req.params.id);
   if(!item)return res.status(404).json({error:'Recipient not found'});
+  if(item.type!=='email')return res.status(400).json({error:'Only email recipients are supported'});
   if(req.body.name!==undefined){
    const name=String(req.body.name||'').trim();
    if(!name)return res.status(400).json({error:'Name is required'});
@@ -104,16 +101,10 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   }
   if(req.body.value!==undefined){
    let value=String(req.body.value||'').trim();
-   if(item.type==='sms'){
-    value=normalizeRecipientMobile(value);
-    if(!value)return res.status(400).json({error:'Mobile number must be exactly 10 digits and start with 6, 7, 8 or 9'});
-   }
-   if(item.type==='email'){
-    value=normalizeRecipientEmail(value);
-    if(!validEmail(value))return res.status(400).json({error:'Enter a valid email address'});
-   }
+   value=normalizeRecipientEmail(value);
+   if(!validEmail(value))return res.status(400).json({error:'Enter a valid email address'});
    const duplicate=await models.NotificationRecipient.findOne({type:item.type,value,_id:{$ne:item._id}}).lean();
-   if(duplicate)return res.status(409).json({error:item.type==='sms'?'This mobile number is already added':'This email is already added'});
+   if(duplicate)return res.status(409).json({error:'This email is already added'});
    item.value=value;
   }
   if(req.body.enabled!==undefined)item.enabled=Boolean(req.body.enabled);
@@ -125,7 +116,7 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
    console.error('[notification recipient] Edit failed',{
     code:error?.code,name:error?.name,message:error?.message
    });
-   if(error?.code===11000)return res.status(409).json({error:item.type==='sms'?'This mobile number is already added':'This email is already added'});
+   if(error?.code===11000)return res.status(409).json({error:'This email is already added'});
    if(error?.name==='ValidationError')return res.status(400).json({error:error.message});
    return res.status(500).json({error:`Could not save recipient: ${error?.message||'Database error'}`});
   }
@@ -177,12 +168,52 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   });
  });
 
- router.get('/sms-preview',async(_req,res)=>{
-  const bellItems=await collectBellNotifications(models);
-  const documents=bellItems.filter(item=>item.kind!=='extended');
-  const recipients=await models.NotificationRecipient.find({enabled:true,type:'sms'}).lean();
-  const smsCount=recipients.length*Math.max(1,Math.ceil(documents.length/4));
-  res.json({numbers:recipients.length,sms:smsCount,documents:documents.length});
+ router.post('/test-daily',async(req,res)=>{
+  if(!req.user.isAdmin)return res.status(403).json({error:'Admin access required'});
+  const recipients=await models.NotificationRecipient.find({enabled:true,type:'email'}).lean();
+  const documents=await collectDocuments(models,new Date());
+  const dateKey=indiaToday();
+  const subject=`Sikka Fleet - Document Notifications - ${new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',day:'2-digit',month:'short',year:'numeric'}).format(new Date()).replace(/ /g,'-')} (Total: ${documents.length})`;
+  const html=buildDailyEmailHtml(documents);
+  const transport=createSmtpTransport();
+  let sentEmail=0,failedEmail=0;
+  if(!transport){
+   for(const recipient of recipients){
+    await models.NotificationDelivery.create({
+     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+     kind:'Manual',dateKey,scheduledDate:dateKey,notificationType:'daily',
+     dedupeKey:`test-daily:${dateKey}:${recipient.value}:${Date.now()}`,
+     documentKeys:documents.map(doc=>doc.documentKey),status:'failed',message:subject,error:'SMTP is not configured',
+     createdBy:req.user.sub,createdByName:req.user.fullName
+    });
+   }
+   failedEmail=recipients.length;
+  }else{
+   for(const recipient of recipients){
+    try{
+     const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
+     await models.NotificationDelivery.create({
+      channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+      kind:'Manual',dateKey,scheduledDate:dateKey,notificationType:'daily',
+      dedupeKey:`test-daily:${dateKey}:${recipient.value}:${Date.now()}`,
+      documentKeys:documents.map(doc=>doc.documentKey),status:'sent',message:subject,
+      providerMessageId:String(result.messageId||''),sentAt:new Date(),createdBy:req.user.sub,createdByName:req.user.fullName
+     });
+     sentEmail++;
+    }catch(error){
+     await models.NotificationDelivery.create({
+      channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+      kind:'Manual',dateKey,scheduledDate:dateKey,notificationType:'daily',
+      dedupeKey:`test-daily:${dateKey}:${recipient.value}:${Date.now()}`,
+      documentKeys:documents.map(doc=>doc.documentKey),status:'failed',message:subject,error:String(error.message||error),
+      createdBy:req.user.sub,createdByName:req.user.fullName
+     });
+     failedEmail++;
+    }
+   }
+  }
+  await audit('send_test_daily_document_notification',req.user.sub,{recipientCount:recipients.length,sentEmail,failedEmail,documentCount:documents.length},req);
+  res.json({sentEmail,failedEmail,recipientCount:recipients.length,documentCount:documents.length});
  });
 
  router.get('/preview',async(_req,res)=>{
@@ -193,11 +224,9 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
    {label:'16 to 30 days',items:documents.filter(item=>item.remaining>=16&&item.remaining<=30)},
    {label:'Expired / Today',items:documents.filter(item=>item.remaining<=0)}
   ].filter(group=>group.items.length);
-  const smsChunks=splitSmsDocuments(documents);
   res.json({
    groups,
    bellLines:documents.map(item=>item.displayMessage),
-   sms:[...smsChunks.map(chunk=>chunk.map(item=>item.displayMessage).join('\n'))],
    emailHtml:''
   });
  });
@@ -214,7 +243,7 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const bellItems=await collectBellNotifications(models);
   const documents=bellItems.filter(item=>item.kind!=='extended');
   const recipientIds=Array.isArray(req.body.recipientIds)?req.body.recipientIds.map(String):[];
-  const channels=Array.isArray(req.body.channels)?req.body.channels.filter(channel=>['sms','email'].includes(channel)):[];
+  const channels=Array.isArray(req.body.channels)?req.body.channels.filter(channel=>channel==='email'):[];
   const notificationKeys=Array.isArray(req.body.notificationKeys)?req.body.notificationKeys.map(String):[];
   if(!documents.length)return res.status(400).json({error:'No expiry notifications'});
   if(!channels.length)return res.status(400).json({error:'Select at least one channel'});
@@ -222,17 +251,13 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
    ?documents.filter(item=>notificationKeys.includes(String(item.documentKey)))
    :documents;
   if(!selectedDocuments.length)return res.status(400).json({error:'No expiry notifications'});
-  const recipientFilter={enabled:true};
+   const recipientFilter={enabled:true,type:'email'};
   if(recipientIds.length)recipientFilter._id={$in:recipientIds};
-  if(channels.length===1)recipientFilter.type=channels[0];
   const recipients=await models.NotificationRecipient.find(recipientFilter).sort({type:1,name:1}).lean();
-  const smsRecipients=recipients.filter(recipient=>recipient.type==='sms');
   const emailRecipients=recipients.filter(recipient=>recipient.type==='email');
   res.json({
    records:selectedDocuments,
-   smsRecipients,
    emailRecipients,
-   smsChunks:splitSmsDocuments(selectedDocuments),
    channelCount:channels.length
   });
  });
@@ -243,7 +268,7 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const bellItems=await collectBellNotifications(models);
   const documents=bellItems.filter(item=>item.kind!=='extended');
   const recipientIds=Array.isArray(req.body.recipientIds)?req.body.recipientIds.map(String):[];
-  const channels=Array.isArray(req.body.channels)?req.body.channels.filter(channel=>['sms','email'].includes(channel)):[];
+  const channels=Array.isArray(req.body.channels)?req.body.channels.filter(channel=>channel==='email'):[];
   const notificationKeys=Array.isArray(req.body.notificationKeys)?req.body.notificationKeys.map(String):[];
   if(!documents.length)return res.status(400).json({error:'No expiry notifications'});
   if(!channels.length)return res.status(400).json({error:'Select at least one channel'});
@@ -254,23 +279,15 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const recipientFilter={enabled:true,type:'email'};
   if(recipientIds.length)recipientFilter._id={$in:recipientIds};
   const recipients=await models.NotificationRecipient.find(recipientFilter).sort({type:1,name:1}).lean();
-  let sentSms=0,failedSms=0,sentEmail=0,failedEmail=0;
+  let sentEmail=0,failedEmail=0;
   for(const recipient of recipients){
    if(recipient.type==='email'&&channels.includes('email')){
     const result=await sendEmailForDocuments(models,recipient,selectedDocuments,'Manual','manual',req.user.sub,req.user.fullName);
     sentEmail+=result.sent||0;failedEmail+=result.failed||0;
    }
   }
-  await audit('send_manual_notification',req.user.sub,{adminName:req.user.fullName,channels:['email'],recipientCount:recipients.length,documentCount:selectedDocuments.length,sentSms,failedSms,sentEmail,failedEmail},req);
-  res.json({sentSms:0,failedSms:0,sentEmail,failedEmail,numbers:0,emails:recipients.length});
- });
-
- router.post('/send-all-sms',async(_req,res)=>{
-  res.status(410).json({error:'SMS sending is disabled for Document Notifications'});
- });
-
- router.post('/send-sms',async(_req,res)=>{
-  res.status(410).json({error:'SMS sending is disabled for Document Notifications'});
+  await audit('send_manual_notification',req.user.sub,{adminName:req.user.fullName,channels:['email'],recipientCount:recipients.length,documentCount:selectedDocuments.length,sentEmail,failedEmail},req);
+  res.json({sentEmail,failedEmail,emails:recipients.length});
  });
 
  router.post('/run-daily',async(req,res)=>{
@@ -280,7 +297,7 @@ function createNotificationRouter({models,auth,requireNotificationSettings,audit
   const secret=authorization.replace(/^Bearer\s+/i,'')||String(req.get('x-cron-secret')||'');
   if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
   const dateKey=indiaToday();
-  const daily=await runSchedulerEvent(models,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>runDailyEmail(models));
+   const daily=await runDailyEmail(models);
   res.json({daily});
  });
 

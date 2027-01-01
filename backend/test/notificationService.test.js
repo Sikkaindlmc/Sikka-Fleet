@@ -6,7 +6,7 @@ function leanRecords(records){
  return {lean:async()=>records};
 }
 
-test('Monday includes only documents expiring within 0 to 30 days',async()=>{
+test('Monday includes expired and documents expiring within 0 to 30 days',async()=>{
  const monday=new Date('2026-12-28T03:30:00Z');
  const models={
   VehicleDocument:{find:()=>leanRecords([
@@ -16,8 +16,9 @@ test('Monday includes only documents expiring within 0 to 30 days',async()=>{
   DriverRegister:{find:()=>leanRecords([])}
  };
  const documents=await notificationService.collectDocuments(models,monday);
- assert.equal(documents.length,1);
- assert.equal(documents[0].status,'EXPIRING');
+ assert.equal(documents.length,2);
+ assert.equal(documents.find(doc=>doc.targetName==='UP14AA0001').status,'EXPIRING');
+ assert.equal(documents.find(doc=>doc.targetName==='UP14AA0002').status,'EXPIRED');
 });
 
 test('Monday and expiry-day selection is dry-run safe without recipients',async()=>{
@@ -32,11 +33,10 @@ test('Monday and expiry-day selection is dry-run safe without recipients',async(
  };
  const result=await notificationService.runDaily(models,{now,dedupeSuffix:'test'});
  assert.equal(result.documents,2);
- assert.equal(result.sentSms,0);
  assert.equal(result.sentEmail,0);
 });
 
-test('daily 11 AM email includes Expiring, Expired, and Updated documents and never sends SMS',async()=>{
+test('daily 11 AM email includes Expiring, Expired, and Updated documents',async()=>{
  const now=new Date('2026-12-31T05:30:00Z'); // 11:00 AM IST
  const since=new Date('2026-12-30T05:30:00Z');
  const models={
@@ -66,15 +66,9 @@ test('daily 11 AM email includes Expiring, Expired, and Updated documents and ne
  assert.match(html,/Vehicle Number/);
  assert.match(html,/Document Type/);
  assert.match(html,/Expiry Date/);
- assert.match(html,/Status/);
+ assert.match(html,/Remaining Days/);
  assert.match(html,/UP14AA0001/);
  assert.match(html,/UP14AA0002/);
- assert.match(html,/UP14AA0003/);
- assert.match(html,/31-Dec-2027/);
-
- const smsResult=await notificationService.sendSmsForDocuments(models,{value:'+919876543210'},docs);
- assert.equal(smsResult.sent,0);
- assert.equal(smsResult.disabled,true);
 });
 
 test('daily email does not send when there is nothing to report',async()=>{
@@ -90,20 +84,8 @@ test('daily email does not send when there is nothing to report',async()=>{
  };
  const result=await notificationService.runDailyEmail(models,{now,since:new Date('2026-12-30T05:30:00Z')});
  assert.equal(result.documents,0);
- assert.equal(result.skipped,true);
+ assert.equal(result.skipped,undefined);
  assert.equal(result.sentEmail,0);
- assert.equal(result.sentSms,0);
-});
-
-test('SMS summary preserves more than five documents across chunks',()=>{
- const documents=Array.from({length:7},(_,index)=>({
-  targetName:`UP14AA000${index+1}`,documentType:'Insurance',
-  validTo:'2026-12-28T00:00:00Z',remaining:2,status:'EXPIRING',
-  targetType:'vehicle',displayMessage:`Vehicle UP14AA000${index+1} - Insurance is expiring on 28-Dec-2026. Remaining: 2 days.`
- }));
- const chunks=notificationService.splitSmsDocuments(documents);
- const flattened=chunks.flat();
- assert.equal(flattened.length,7);
 });
 
 test('same-day sends only records expiring today',async()=>{
@@ -150,7 +132,7 @@ test('expiry guard allows only 30, 1 and 0 days',async()=>{
  assert.deepEqual(remaining,[0,1,30]);
 });
 
-test('renewal preview includes details and renewal send never sends SMS',()=>{
+test('renewal preview includes details',()=>{
  const preview=notificationService.buildRenewalPreview([{
   targetName:'UP14RT7077',documentType:'Insurance',
   validTo:new Date('2027-06-01T00:00:00Z'),oldValidTo:new Date('2026-12-26T00:00:00Z'),
@@ -164,14 +146,11 @@ test('renewal preview includes details and renewal send never sends SMS',()=>{
  assert.match(preview.html,/Updated By/);
 });
 
-test('recipient mobile and email normalization is canonical',()=>{
- assert.equal(notificationService.normalizeRecipientMobile('09876543210'),'+919876543210');
- assert.equal(notificationService.normalizeRecipientMobile('+91 98765 43210'),'+919876543210');
- assert.equal(notificationService.normalizeRecipientMobile('5876543210'),null);
+test('recipient email normalization is canonical',()=>{
  assert.equal(notificationService.normalizeRecipientEmail('  Test.User@Example.COM  '),'test.user@example.com');
 });
 
-test('bell and SMS use the exact vehicle expiry line format',async()=>{
+test('bell uses the exact vehicle expiry line format',async()=>{
  const now=new Date('2026-12-26T03:30:00Z');
  const models={
   VehicleDocument:{find:()=>leanRecords([

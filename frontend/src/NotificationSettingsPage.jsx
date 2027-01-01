@@ -7,7 +7,7 @@ function showToast(text,type='success'){
  window.dispatchEvent(new CustomEvent('toast',{detail:{text,type}}));
 }
 
-export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
+export default function NotificationSettingsPage({Modal,AnimatedButton,Table,isAdmin=false}){
  const [recipients,setRecipients]=useState([]);
  const [history,setHistory]=useState([]);
  const [historyPage,setHistoryPage]=useState(1);
@@ -22,7 +22,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
  const historyLoadRef=useRef(null);
  const [modal,setModal]=useState(false);
  const [editing,setEditing]=useState(null);
- const [form,setForm]=useState({name:'',type:'sms',value:'',enabled:true});
+ const [form,setForm]=useState({name:'',type:'email',value:'',enabled:true});
  const [saving,setSaving]=useState(false);
  const [deleteTarget,setDeleteTarget]=useState(null);
  const [deleting,setDeleting]=useState(false);
@@ -40,6 +40,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
  const [manualPreview,setManualPreview]=useState(null);
  const [manualPreviewOpen,setManualPreviewOpen]=useState(false);
  const [eligibleNotificationCount,setEligibleNotificationCount]=useState(0);
+ const [testSending,setTestSending]=useState(false);
 
  const load=async()=>{
   try{
@@ -47,7 +48,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
    setRecipients(Array.isArray(recipientResponse.data?.items)?recipientResponse.data.items:[]);
    try{
     const previewResponse=await axios.get('/notification-settings/preview');
-    setPreview(previewResponse.data||{groups:[],sms:[],bellLines:[]});
+    setPreview(previewResponse.data||{groups:[],bellLines:[]});
     setEligibleNotificationCount(Number(previewResponse.data?.bellLines?.length)||0);
    }catch{setEligibleNotificationCount(0)}
    try{
@@ -91,33 +92,22 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
   return()=>clearTimeout(timer);
  },[historySearchInput]);
 
-  const mobileDigits=value=>{
-   let digits=String(value||'').replace(/\D/g,'');
-   if(digits.startsWith('91')&&digits.length===12)digits=digits.slice(2);
-   else if(digits.startsWith('0')&&digits.length===11)digits=digits.slice(1);
-   return digits.slice(0,10);
-  };
-  const mobileValid=value=>/^[6-9]\d{9}$/.test(mobileDigits(value));
-
- const openAdd=type=>{
-  setEditing(null);setForm({name:'',type,value:'',enabled:true});setModal(true);
+  const openAdd=()=>{
+   setEditing(null);setForm({name:'',type:'email',value:'',enabled:true});setModal(true);
  };
  const openEdit=item=>{
-   setEditing(item);setForm({name:item.name,type:item.type,value:item.type==='sms'?mobileDigits(item.value):item.value,enabled:item.enabled!==false});setModal(true);
+   setEditing(item);setForm({name:item.name,type:'email',value:item.value,enabled:item.enabled!==false});setModal(true);
  };
  const save=async()=>{
   if(!form.name.trim()||!form.value.trim()){
    showToast('Name and number/email are required','error');return;
   }
-   if(form.type==='sms'&&!mobileValid(form.value)){
-    showToast('Mobile number must be exactly 10 digits and start with 6, 7, 8 or 9','error');return;
-   }
    if(form.type==='email'&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.value.trim().replace(/\s/g,''))){
     showToast('Enter a valid email address','error');return;
    }
   setSaving(true);
   try{
-    const payload={...form,value:form.type==='sms'?`+91${mobileDigits(form.value)}`:form.value.trim().replace(/\s/g,'').toLowerCase()};
+    const payload={...form,type:'email',value:form.value.trim().replace(/\s/g,'').toLowerCase()};
     if(editing)await axios.put(`/notification-settings/recipients/${editing._id}`,payload);
     else await axios.post('/notification-settings/recipients',payload);
    showToast(editing?'Recipient updated':'Recipient added');
@@ -145,7 +135,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
   setPreviewLoading(true);
   try{
    const response=await axios.get('/notification-settings/preview');
-   setPreview(response.data||{groups:[],bellLines:[],sms:[]});
+   setPreview(response.data||{groups:[],bellLines:[]});
    setPreviewOpen(true);
   }catch(error){
    showToast(error.response?.data?.error||'Preview could not be loaded','error');
@@ -162,6 +152,18 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
    showToast(error.response?.data?.error||error.message||'Could not remove duplicate entries','error');
   }
  };
+  const sendTestEmail=async()=>{
+   if(!isAdmin||testSending)return;
+   if(!window.confirm('Send a test daily document notification email to all enabled email recipients?'))return;
+   setTestSending(true);
+   try{
+    const response=await axios.post('/notification-settings/test-daily');
+    showToast(`Test email sent: ${response.data?.sentEmail||0}. Failed: ${response.data?.failedEmail||0}`);
+    await load();
+   }catch(error){
+    showToast(error.response?.data?.error||error.message||'Test email could not be sent','error');
+   }finally{setTestSending(false)}
+  };
  const sendAll=async()=>{
   try{
    const recipientIds=manualRecipientScope==='all'?[]:manualRecipients;
@@ -185,34 +187,32 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
    const response=await axios.post('/notification-settings/send',{
     confirm:true,recipientIds,channels:manualChannels,notificationKeys
    });
-   showToast(`Sent: SMS ${response.data?.sentSms||0}, Email ${response.data?.sentEmail||0}. Failed: SMS ${response.data?.failedSms||0}, Email ${response.data?.failedEmail||0}`);
+   showToast(`Sent email: ${response.data?.sentEmail||0}. Failed: ${response.data?.failedEmail||0}`);
    setManualPreviewOpen(false);await load();
   }catch(error){
    showToast(error.response?.data?.error||error.message||'Manual send failed','error');
   }finally{setSendingAll(false)}
  };
 
- const sms=recipients.filter(item=>item.type==='sms');
  const email=recipients.filter(item=>item.type==='email');
  return <div className="notification-settings-page">
   <div className="notification-settings-head">
-   <div><h1>Notification Settings</h1><p>SMS numbers and email recipients</p></div>
-   <div className="notification-settings-head-actions"><AnimatedButton variant="ghost" loading={previewLoading} onClick={openPreview}>Preview Bell / SMS</AnimatedButton><AnimatedButton variant="blue" loading={sendingAll} disabled={eligibleNotificationCount===0} onClick={sendAll}>{eligibleNotificationCount===0?'No expiry notifications':'Preview & Send'}</AnimatedButton></div>
+   <div><h1>Notification Settings</h1><p>Email recipients</p></div>
+   <div className="notification-settings-head-actions">{isAdmin&&<AnimatedButton variant="orange" loading={testSending} onClick={sendTestEmail}>Send Test Email</AnimatedButton>}<AnimatedButton variant="ghost" loading={previewLoading} onClick={openPreview}>Preview Bell</AnimatedButton><AnimatedButton variant="blue" loading={sendingAll} disabled={eligibleNotificationCount===0} onClick={sendAll}>{eligibleNotificationCount===0?'No expiry notifications':'Preview & Send'}</AnimatedButton></div>
   </div>
    {duplicates.length>0&&<div className="duplicate-warning"><span>{duplicates.length} duplicate recipient group(s) found. No record was removed.</span><AnimatedButton variant="orange" onClick={()=>setDuplicateModal(true)}>View duplicates</AnimatedButton></div>}
   <div className="notification-settings-actions">
-   <AnimatedButton variant="green" onClick={()=>openAdd('sms')}><Plus size={16}/> Add SMS Number</AnimatedButton>
-   <AnimatedButton variant="green" onClick={()=>openAdd('email')}><Plus size={16}/> Add Email ID</AnimatedButton>
+   <AnimatedButton variant="green" onClick={()=>openAdd()}><Plus size={16}/> Add Email ID</AnimatedButton>
   </div>
   <section className="notification-manual-controls">
    <h2>Manual Send</h2>
    <div className="notification-manual-grid">
     <fieldset><legend>Recipients</legend>
      <label><input type="checkbox" checked={manualRecipientScope==='all'} onChange={e=>setManualRecipientScope(e.target.checked?'all':'selected')}/> All added and ON recipients</label>
-     {manualRecipientScope==='selected'&&[...sms,...email].map(recipient=><label key={recipient._id}><input type="checkbox" checked={manualRecipients.includes(recipient._id)} onChange={e=>setManualRecipients(current=>e.target.checked?[...current,recipient._id]:current.filter(id=>id!==recipient._id))}/> {recipient.name} — {recipient.type==='sms'?mobileDigits(recipient.value):recipient.value}</label>)}
+     {manualRecipientScope==='selected'&&email.map(recipient=><label key={recipient._id}><input type="checkbox" checked={manualRecipients.includes(recipient._id)} onChange={e=>setManualRecipients(current=>e.target.checked?[...current,recipient._id]:current.filter(id=>id!==recipient._id))}/> {recipient.name} — {recipient.value}</label>)}
     </fieldset>
     <fieldset><legend>Channel</legend>
-     <label><input type="checkbox" checked={manualChannels.includes('email')} onChange={e=>setManualChannels(e.target.checked?['email']:[])}/> Email</label>
+     <label><input type="checkbox" checked readOnly/> Email</label>
     </fieldset>
     <fieldset><legend>Notifications</legend>
      <label><input type="radio" name="manual-notification-scope" checked={manualNotificationScope==='all'} onChange={()=>setManualNotificationScope('all')}/> All eligible notifications</label>
@@ -220,13 +220,6 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
      {manualNotificationScope==='selected'&&preview?.groups?.flatMap(group=>group.items||[]).map(item=><label key={item.documentKey}><input type="checkbox" checked={manualNotificationKeys.includes(item.documentKey)} onChange={e=>setManualNotificationKeys(current=>e.target.checked?[...current,item.documentKey]:current.filter(key=>key!==item.documentKey))}/> {item.displayMessage}</label>)}
     </fieldset>
    </div>
-  </section>
-  <section className="notification-settings-section">
-   <h2>SMS Numbers</h2>
-   {sms.length?<Table headers={['Name','Mobile','Status','Actions']} rows={sms.map(item=>[
-    item.name,mobileDigits(item.value),<button type="button" className={`recipient-toggle ${item.enabled?'on':''}`} onClick={()=>toggle(item)}>{item.enabled?'ON':'OFF'}</button>,
-    <div className="row-actions" key={item._id}><AnimatedButton variant="blue" onClick={()=>openEdit(item)}><Edit3 size={15}/></AnimatedButton><AnimatedButton variant="red" onClick={()=>setDeleteTarget(item)}><Trash2 size={15}/></AnimatedButton></div>
-   ])}/>:<p className="notification-empty">No SMS numbers saved.</p>}
   </section>
   <section className="notification-settings-section">
    <h2>Email IDs</h2>
@@ -242,7 +235,7 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
      type="search"
      value={historySearchInput}
      onChange={event=>setHistorySearchInput(event.target.value)}
-     placeholder="Search time, name, number, email, kind, status or result"
+     placeholder="Search time, name, email, kind, status or result"
      aria-label="Search send history"
     />
     {historySearchInput&&<button type="button" className="history-search-clear" aria-label="Clear search" onClick={()=>setHistorySearchInput('')}>×</button>}
@@ -276,18 +269,16 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
 
   <Modal open={modal} onClose={()=>setModal(false)} title={editing?'Edit recipient':'Add recipient'} disableClose={saving}>
    <div className="form-grid">
-    <label>Type<select disabled={Boolean(editing)} value={form.type} onChange={e=>setForm({...form,type:e.target.value})}><option value="sms">SMS Number</option><option value="email">Email ID</option></select></label>
+    <label>Type<select disabled value="email"><option value="email">Email ID</option></select></label>
     <label>Name<input value={form.name} onChange={e=>setForm({...form,name:e.target.value})}/></label>
-     {form.type==='sms'
-      ?<label>Mobile Number<div className="mobile-prefix-input"><span>+91</span><input inputMode="numeric" maxLength={10} value={form.value} onChange={e=>setForm({...form,value:mobileDigits(e.target.value)})}/></div></label>
-      :<label>Email<input value={form.value} onChange={e=>setForm({...form,value:e.target.value})}/></label>}
+     <label>Email<input value={form.value} onChange={e=>setForm({...form,value:e.target.value})}/></label>
     <label>Status<select value={form.enabled?'true':'false'} onChange={e=>setForm({...form,enabled:e.target.value==='true'})}><option value="true">ON</option><option value="false">OFF</option></select></label>
    </div>
    <div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div>
   </Modal>
   <Modal open={manualPreviewOpen} onClose={()=>setManualPreviewOpen(false)} title="Manual Send Preview" size="lg" disableClose={sendingAll}>
    {manualPreview&&<div className="notification-preview-grid">
-    <section><h3>Recipients</h3><p>{manualPreview.smsRecipients?.length||0} SMS, {manualPreview.emailRecipients?.length||0} Email</p></section>
+    <section><h3>Recipients</h3><p>{manualPreview.emailRecipients?.length||0} Email</p></section>
     <section><h3>Vehicle document notifications</h3>{manualPreview.records?.map((record,index)=><p key={index}>{record.displayMessage}</p>)}</section>
    </div>}
    <div className="modal-actions"><AnimatedButton variant="ghost" onClick={()=>setManualPreviewOpen(false)} disabled={sendingAll}>Cancel</AnimatedButton><AnimatedButton variant="blue" loading={sendingAll} onClick={confirmManualSend}>Confirm Send</AnimatedButton></div>
@@ -295,12 +286,11 @@ export default function NotificationSettingsPage({Modal,AnimatedButton,Table}){
    <Modal open={previewOpen} onClose={()=>setPreviewOpen(false)} title="Bell and Message Preview" size="lg">
     <div className="notification-preview-grid">
      <section><h3>Bell popup records</h3>{preview?.groups?.length?preview.groups.map(group=><div key={group.label}><h4>{group.label}</h4>{group.items.map((item,index)=><p key={index}>{item.displayMessage}</p>)}</div>):<p>No records.</p>}</section>
-     <section><h3>SMS preview</h3>{preview?.sms?.length?preview.sms.map((message,index)=><pre key={index}>{message}</pre>):<p>No SMS records.</p>}</section>
     </div>
     <div className="modal-actions"><AnimatedButton variant="ghost" onClick={()=>setPreviewOpen(false)}>Close</AnimatedButton></div>
    </Modal>
   <Modal open={duplicateModal} onClose={()=>setDuplicateModal(false)} title="Duplicate recipients" size="lg">
-    <div className="duplicate-list">{duplicates.map((group,index)=><div className="duplicate-group" key={`${group.type}-${group.value}-${index}`}><strong>{group.type==='sms'?'Mobile':'Email'}:</strong> {group.value}<br/><span>{group.names.join(', ')}</span></div>)}</div>
+    <div className="duplicate-list">{duplicates.map((group,index)=><div className="duplicate-group" key={`${group.type}-${group.value}-${index}`}><strong>Email:</strong> {group.value}<br/><span>{group.names.join(', ')}</span></div>)}</div>
     <p>Removal will keep the first record and remove the others in each duplicate group.</p>
     <div className="modal-actions"><AnimatedButton variant="ghost" onClick={()=>setDuplicateModal(false)}>Cancel</AnimatedButton><AnimatedButton variant="red" onClick={removeDuplicates}>Remove duplicates</AnimatedButton></div>
   </Modal>

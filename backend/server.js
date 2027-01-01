@@ -78,6 +78,8 @@ const liveHistoryService=require('./services/liveHistoryService');
 const {aiChatRequestValidators,getAiChatValidationError}=require('./services/aiChatValidation');
 const historyRetention=require('./jobs/historyRetention');
 const {backfillPlanActors}=require('./services/planActorBackfill');
+const {normalizeCustomerCode,normalizeGstin,validateGstin}=require('./services/customerValidation');
+const {normalizeVehicleNumber,validateTripPayload}=require('./services/tripValidation');
 const {getActivePlanExpiryFilter,setPlanExpiryAfterPlantExit}=require('./services/planExpiry');
 const {getPlantRadiusMeters}=require('./services/plantGeofence');
 const createVehicleRegistryRouter=require('./routes/vehicleRegistryRoutes');
@@ -221,7 +223,7 @@ app.get('/api/notification-settings/run-daily',async(req,res)=>{
  if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
  try{
   const dateKey=notificationService.indiaToday();
-  const daily=await notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M));
+  const daily=await notificationService.runDailyEmail(M);
   res.json({daily});
  }catch(error){
   console.error('[notifications] Protected daily alert failed',error);
@@ -621,12 +623,7 @@ async function migrateNotificationRecipientIndexes(){
  const normalized=new Map();
  for(const record of records){
   let value='';
-  if(record.type==='sms'){
-   let digits=String(record.value||'').replace(/\D/g,'');
-   if(digits.startsWith('91')&&digits.length===12)digits=digits.slice(2);
-   else if(digits.startsWith('0')&&digits.length===11)digits=digits.slice(1);
-   if(/^[6-9]\d{9}$/.test(digits))value=`+91${digits}`;
-  }else if(record.type==='email'){
+   if(record.type==='email'){
    value=String(record.value||'').replace(/\s/g,'').toLowerCase();
   }
   if(!value)continue;
@@ -655,6 +652,25 @@ async function migrateNotificationRecipientIndexes(){
   console.warn(`[notifications] ${duplicateGroups.length} duplicate recipient group(s) found; saved records were not deleted`);
  }
 }
+async function migrateCustomerCodeIndexes(){
+ const customers=await M.Customer.find({}).lean();
+ const groups=new Map();
+ for(const customer of customers){
+  const code=normalizeCustomerCode(customer.customerCode);
+  if(!code)continue;
+  const key=code.toLowerCase();
+  if(!groups.has(key))groups.set(key,[]);
+  groups.get(key).push(customer);
+  if(customer.customerCode!==code||customer.customerCodeNormalized!==key){
+   await M.Customer.updateOne({_id:customer._id},{$set:{customerCode:code,customerCodeNormalized:key}});
+  }
+ }
+ const duplicates=[...groups.values()].filter(rows=>rows.length>1);
+ if(duplicates.length){
+  console.warn(`[customers] ${duplicates.length} duplicate customer code group(s) found; saved records were not deleted`);
+ }
+ await M.Customer.createIndexes();
+}
 async function ensureInitialized(){
  if(mongoose.connection.readyState===1)return;
  if(!initPromise){
@@ -668,6 +684,9 @@ async function ensureInitialized(){
    console.log('MongoDB Atlas connected successfully');
    await migrateNotificationRecipientIndexes().catch(error=>{
     console.error('[notifications] Recipient index migration failed',error.message);
+   });
+   await migrateCustomerCodeIndexes().catch(error=>{
+    console.error('[customers] Customer code index migration failed',error.message);
    });
    await M.SikkaAiChat.createIndexes().catch(()=>{});
    await M.NotificationDelivery.createIndexes().catch(()=>{});
@@ -2013,6 +2032,159 @@ app.delete('/api/plants/:id',auth,permission('Plant','edit'),async(req,res)=>{
  const p=await M.Plant.findByIdAndDelete(req.params.id);if(!p)return res.status(404).json({error:'Plant not found'});await audit('delete_plant',req.user.sub,{plantId:p.plantId,name:p.name},req);res.json({ok:true});
 });
 
+app.get('/api/customers',auth,async(req,res)=>{
+ const customers=await M.Customer.find({active:true}).sort({customerName:1}).lean();
+ res.json(customers.map(customer=>({
+  ...customer,
+  plantCodes:Array.isArray(customer.plantCodes)&&customer.plantCodes.length
+   ?customer.plantCodes
+   :(customer.plantCode?[String(customer.plantCode).split(',').map(code=>code.trim()).filter(Boolean)]:[])
+ })));
+});
+app.post('/api/customers',auth,async(req,res)=>{
+ const body=req.body||{};
+ const plantCodes=[...(Array.isArray(body.plantCodes)?body.plantCodes:(body.plantCodes?String(body.plantCodes).split(','):[... (body.plantCode?[body.plantCode]:[])]))].map(code=>String(code||'').trim().toUpperCase()).filter(Boolean);
+ const customerCode=normalizeCustomerCode(body.customerCode);
+ const gstValidation=validateGstin(body.gstin);
+ if(!plantCodes.length||!customerCode||!String(body.customerName||'').trim()||!String(body.city||'').trim()||!gstValidation.valid){
+  return res.status(400).json({error:!plantCodes.length?'Plant is required':!customerCode?'Customer Code is required':!String(body.customerName||'').trim()?'Customer Name is required':!String(body.city||'').trim()?'City is required':gstValidation.reason});
+ }
+ const validPlants=await M.Plant.find({$or:[{plantId:{$in:plantCodes}},{code:{$in:plantCodes}}]}).lean();
+ const validCodes=new Set(validPlants.flatMap(plant=>[plant.plantId,plant.code].filter(Boolean).map(code=>String(code).toUpperCase())));
+ const invalidPlant=plantCodes.find(code=>!validCodes.has(code));
+ if(invalidPlant)return res.status(400).json({error:`Invalid plant code: ${invalidPlant}`});
+ const existingCustomers=await M.Customer.find({}, {customerCode:1,customerCodeNormalized:1,_id:0}).lean();
+ if(existingCustomers.some(customer=>normalizeCustomerCode(customer.customerCode||customer.customerCodeNormalized).toLowerCase()===customerCode.toLowerCase())){
+  return res.status(409).json({error:'Customer code already exists'});
+ }
+ const gstin=normalizeGstin(gstValidation.gstin);
+ const pan=gstin.length>=12?gstin.slice(2,12):(String(body.pan||'').trim().toUpperCase());
+ const stateMap=gstin.length>=2?gstin.slice(0,2):'';
+ const gstStates={'01':'Jammu and Kashmir','02':'Himachal Pradesh','03':'Punjab','04':'Chandigarh','05':'Uttarakhand','06':'Haryana','07':'Delhi','08':'Rajasthan','09':'Uttar Pradesh','10':'Bihar','11':'Sikkim','12':'Arunachal Pradesh','13':'Nagaland','14':'Manipur','15':'Mizoram','16':'Tripura','17':'Meghalaya','18':'Assam','19':'West Bengal','20':'Jharkhand','21':'Odisha','22':'Chhattisgarh','23':'Madhya Pradesh','24':'Gujarat','25':'Daman and Diu','26':'Dadra and Nagar Haveli','27':'Maharashtra','28':'Andhra Pradesh','29':'Karnataka','30':'Goa','31':'Lakshadweep','32':'Kerala','33':'Tamil Nadu','34':'Puducherry','35':'Andaman and Nicobar Islands','36':'Telangana','37':'Andhra Pradesh','38':'Ladakh','97':'Other Territory','99':'Centre Jurisdiction'};
+ try{
+  const customer=await M.Customer.create({...body,plantCodes:[...new Set(plantCodes)],customerCode,customerCodeNormalized:customerCode.toLowerCase(),gstin,pan,state:gstStates[stateMap]||String(body.state||'').trim(),active:true,createdBy:req.user.sub,updatedBy:req.user.sub});
+  await audit('create_customer',req.user.sub,{customerCode:customer.customerCode,customerName:customer.customerName},req);
+  res.status(201).json(customer);
+ }catch(error){
+  if(error.code===11000)return res.status(409).json({error:'Customer code already exists'});
+  throw error;
+ }
+});
+app.put('/api/customers/:id',auth,async(req,res)=>{
+ const body=req.body||{};
+ const plantCodes=[...(Array.isArray(body.plantCodes)?body.plantCodes:(body.plantCodes?String(body.plantCodes).split(','):(body.plantCode?[body.plantCode]:[])))].map(code=>String(code||'').trim().toUpperCase()).filter(Boolean);
+ const customerCode=normalizeCustomerCode(body.customerCode);
+ const gstValidation=validateGstin(body.gstin);
+ if(!plantCodes.length||!customerCode||!String(body.customerName||'').trim()||!String(body.city||'').trim()||!gstValidation.valid){
+  return res.status(400).json({error:!plantCodes.length?'Plant is required':!customerCode?'Customer Code is required':!String(body.customerName||'').trim()?'Customer Name is required':!String(body.city||'').trim()?'City is required':gstValidation.reason});
+ }
+ const validPlants=await M.Plant.find({$or:[{plantId:{$in:plantCodes}},{code:{$in:plantCodes}}]}).lean();
+ const validCodes=new Set(validPlants.flatMap(plant=>[plant.plantId,plant.code].filter(Boolean).map(code=>String(code).toUpperCase())));
+ const invalidPlant=plantCodes.find(code=>!validCodes.has(code));
+ if(invalidPlant)return res.status(400).json({error:`Invalid plant code: ${invalidPlant}`});
+ const existingCustomers=await M.Customer.find({_id:{$ne:req.params.id}}, {customerCode:1,customerCodeNormalized:1,_id:0}).lean();
+ if(existingCustomers.some(customer=>normalizeCustomerCode(customer.customerCode||customer.customerCodeNormalized).toLowerCase()===customerCode.toLowerCase()))return res.status(409).json({error:'Customer code already exists'});
+ const gstin=normalizeGstin(gstValidation.gstin);
+ const pan=gstin.length>=12?gstin.slice(2,12):(String(body.pan||'').trim().toUpperCase());
+ const stateMap=gstin.length>=2?gstin.slice(0,2):'';
+ const gstStates={'01':'Jammu and Kashmir','02':'Himachal Pradesh','03':'Punjab','04':'Chandigarh','05':'Uttarakhand','06':'Haryana','07':'Delhi','08':'Rajasthan','09':'Uttar Pradesh','10':'Bihar','11':'Sikkim','12':'Arunachal Pradesh','13':'Nagaland','14':'Manipur','15':'Mizoram','16':'Tripura','17':'Meghalaya','18':'Assam','19':'West Bengal','20':'Jharkhand','21':'Odisha','22':'Chhattisgarh','23':'Madhya Pradesh','24':'Gujarat','25':'Daman and Diu','26':'Dadra and Nagar Haveli','27':'Maharashtra','28':'Andhra Pradesh','29':'Karnataka','30':'Goa','31':'Lakshadweep','32':'Kerala','33':'Tamil Nadu','34':'Puducherry','35':'Andaman and Nicobar Islands','36':'Telangana','37':'Andhra Pradesh','38':'Ladakh','97':'Other Territory','99':'Centre Jurisdiction'};
+ const customer=await M.Customer.findByIdAndUpdate(req.params.id,{$set:{...body,plantCodes:[...new Set(plantCodes)],customerCode,customerCodeNormalized:customerCode.toLowerCase(),gstin,pan,state:gstStates[stateMap]||String(body.state||'').trim(),updatedBy:req.user.sub}}, {returnDocument:'after',runValidators:true});
+ if(!customer)return res.status(404).json({error:'Customer not found'});
+ await audit('edit_customer',req.user.sub,{customerCode:customer.customerCode,customerName:customer.customerName},req);
+ res.json(customer);
+});
+app.delete('/api/customers/:id',auth,async(req,res)=>{
+ if(!req.user.isAdmin)return res.status(403).json({error:'Only admin can delete customers'});
+ if(req.body?.confirmation!=='DELETE')return res.status(400).json({error:'Type DELETE to confirm customer deletion'});
+ const customer=await M.Customer.findByIdAndUpdate(req.params.id,{$set:{active:false,updatedBy:req.user.sub}}, {returnDocument:'after'});
+ if(!customer)return res.status(404).json({error:'Customer not found'});
+ await audit('delete_customer',req.user.sub,{customerCode:customer.customerCode,customerName:customer.customerName},req);
+ res.json({ok:true});
+});
+app.post('/api/customers/bulk',auth,async(req,res)=>{
+ const rows=Array.isArray(req.body?.rows)?req.body.rows:[];
+ let inserted=0;
+ const errors=[];
+ const existingCodes=new Set((await M.Customer.find({}, {customerCode:1,customerCodeNormalized:1,_id:0}).lean()).map(row=>normalizeCustomerCode(row.customerCode||row.customerCodeNormalized).toLowerCase()).filter(Boolean));
+ const plants=await M.Plant.find({}, {plantId:1,code:1,_id:0}).lean();
+ const validPlantCodes=new Set(plants.flatMap(plant=>[plant.plantId,plant.code].filter(Boolean).map(code=>String(code).trim().toUpperCase())));
+ const gstStates={'01':'Jammu and Kashmir','02':'Himachal Pradesh','03':'Punjab','04':'Chandigarh','05':'Uttarakhand','06':'Haryana','07':'Delhi','08':'Rajasthan','09':'Uttar Pradesh','10':'Bihar','11':'Sikkim','12':'Arunachal Pradesh','13':'Nagaland','14':'Manipur','15':'Mizoram','16':'Tripura','17':'Meghalaya','18':'Assam','19':'West Bengal','20':'Jharkhand','21':'Odisha','22':'Chhattisgarh','23':'Madhya Pradesh','24':'Gujarat','25':'Daman and Diu','26':'Dadra and Nagar Haveli','27':'Maharashtra','28':'Andhra Pradesh','29':'Karnataka','30':'Goa','31':'Lakshadweep','32':'Kerala','33':'Tamil Nadu','34':'Puducherry','35':'Andaman and Nicobar Islands','36':'Telangana','37':'Andhra Pradesh','38':'Ladakh','97':'Other Territory','99':'Centre Jurisdiction'};
+ for(const row of rows){
+  const rowNumber=rows.indexOf(row)+2;
+  const plantCodes=[...(Array.isArray(row.plantCodes)?row.plantCodes:String(row.plantCodes||row.plantCode||'').split(','))].map(code=>String(code||'').trim().toUpperCase()).filter(Boolean);
+  const customerCode=String(row.customerCode||'').trim().toUpperCase();
+  const customerName=String(row.customerName||'').trim();
+  const city=String(row.city||'').trim();
+  const postalCode=String(row.postalCode||'').trim();
+  const gstValidation=validateGstin(row.gstin);
+  if(!plantCodes.length||!customerCode||!customerName||!city||!gstValidation.valid){
+   const reason=!plantCodes.length?'Plant is required':!customerCode?'Customer Code is required':!customerName?'Customer Name is required':!city?'City is required':gstValidation.reason;
+   errors.push({row:rowNumber,customerCode,reason});
+   continue;
+  }
+  const invalidPlant=plantCodes.find(code=>!validPlantCodes.has(code));
+  if(invalidPlant){
+    errors.push({row:rowNumber,customerCode,reason:`Invalid plant code: ${invalidPlant}`});
+   continue;
+  }
+   const normalizedCode=customerCode.toLowerCase();
+   if(existingCodes.has(normalizedCode)){
+    errors.push({row:rowNumber,customerCode,reason:'Customer Code already exists'});
+   continue;
+  }
+   const gstin=normalizeGstin(gstValidation.gstin);
+  const pan=gstin.length>=12?gstin.slice(2,12):String(row.pan||'').trim().toUpperCase();
+  const state=gstin.length>=2?(gstStates[gstin.slice(0,2)]||String(row.state||'').trim()):String(row.state||'').trim();
+  await M.Customer.create({...row,plantCodes:[...new Set(plantCodes)],customerCode,customerCodeNormalized:normalizedCode,customerName,city,postalCode,gstin,pan,state,active:true,createdBy:req.user.sub});
+  existingCodes.add(normalizedCode);
+  inserted++;
+ }
+ res.status(201).json({inserted,skipped:errors.length,errors});
+});
+
+app.get('/api/trips',auth,async(req,res)=>{
+ res.json(await M.Trip.find().sort({createdAt:-1}).lean());
+});
+app.post('/api/trips',auth,async(req,res)=>{
+ const tripErrors=validateTripPayload(req.body||{});
+ if(Object.keys(tripErrors).length){
+  return res.status(400).json({error:Object.values(tripErrors)[0],fields:tripErrors});
+ }
+ let tripId=String(req.body?.tripId||'').trim().toUpperCase();
+ if(!tripId){
+  let unique=false;
+  while(!unique){
+   const candidate=`S${String(Date.now()).slice(-10).padStart(10,'0')}`;
+   unique=!await M.Trip.exists({tripId:candidate});
+   tripId=candidate;
+  }
+ }
+ if(await M.Trip.exists({tripId}))return res.status(409).json({error:'Trip ID already exists'});
+ const trip=await M.Trip.create({...req.body,vehicleNumber:normalizeVehicleNumber(req.body.vehicleNumber),tripId,status:'Load Status',createdBy:req.user.sub,updatedBy:req.user.sub});
+ await audit('create_trip',req.user.sub,{tripId:trip.tripId},req);
+ res.status(201).json(trip);
+});
+app.put('/api/trips/:id',auth,async(req,res)=>{
+ const tripErrors=Object.prototype.hasOwnProperty.call(req.body||{},'vehicleNumber')?validateTripPayload(req.body||{}):{};
+  if(Object.keys(tripErrors).length){
+  return res.status(400).json({error:Object.values(tripErrors)[0],fields:tripErrors});
+ }
+ const tripUpdates={...req.body,updatedBy:req.user.sub};
+ if(Object.prototype.hasOwnProperty.call(req.body||{},'vehicleNumber'))tripUpdates.vehicleNumber=normalizeVehicleNumber(req.body.vehicleNumber);
+ const trip=await M.Trip.findByIdAndUpdate(req.params.id,{$set:tripUpdates}, {returnDocument:'after',runValidators:true});
+ if(!trip)return res.status(404).json({error:'Trip not found'});
+ await audit('edit_trip',req.user.sub,{tripId:trip.tripId,status:trip.status},req);
+ res.json(trip);
+});
+app.delete('/api/trips/:id',auth,async(req,res)=>{
+ if(!req.user.isAdmin)return res.status(403).json({error:'Only admin can delete trips'});
+ if(req.body?.confirmation!=='DELETE')return res.status(400).json({error:'Type DELETE to confirm trip deletion'});
+ const trip=await M.Trip.findByIdAndDelete(req.params.id);
+ if(!trip)return res.status(404).json({error:'Trip not found'});
+ await audit('delete_trip',req.user.sub,{tripId:trip.tripId},req);
+ res.json({ok:true});
+});
+
 app.get('/api/tracking',auth,permission('GPS Track','view'),async(req,res)=>{
  const [snapshot,syncStatus,providerStatuses]=await Promise.all([
   fleetSnapshotService.getOperationalSnapshot(M),
@@ -2319,11 +2491,9 @@ app.get('/api/plans/:vehicle',auth,permission('Dashboard','view'),async(req,res)
   const updaterId=String(plan.updatedByUserId||'');
   const createdByName=plan.createdByName||profileNames.get(creatorId)||null;
   const updatedByName=plan.updatedByName||profileNames.get(updaterId)||null;
-  const hasBeenUpdated=Boolean(plan.updatedByUserId||plan.updatedByName)||
-   new Date(plan.updatedAt||0).getTime()>new Date(plan.createdAt||0).getTime();
   return {
    ...plan,createdByName,updatedByName,
-   createdByDisplayName:hasBeenUpdated?updatedByName:createdByName
+    createdByDisplayName:createdByName
   };
  }));
 });
@@ -2671,6 +2841,13 @@ function startDailyJobs(){
    console.error('[notifications] 11 AM IST backend scheduler failed',error);
   }
  },{timezone:'Asia/Kolkata'});
+ try{
+  const dateKey=notificationService.indiaToday();
+  notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M))
+   .catch(error=>console.error('[notifications] startup catch-up failed',error));
+ }catch(error){
+  console.error('[notifications] startup catch-up could not be queued',error);
+ }
 }
 
 function startLocalGpsScheduler(){
