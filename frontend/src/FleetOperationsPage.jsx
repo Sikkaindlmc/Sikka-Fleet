@@ -359,6 +359,16 @@ const emptyTrip=()=>({
   ewaybillExpiry:tomorrowIst(),assignOdometer:''
 });
 
+const plantCodeFor=plant=>String(plant?.plantId||plant?.code||plant?.name||'').trim();
+const plantNameFor=(code,plants)=>{
+  const normalized=String(code||'').trim();
+  const plant=(plants||[]).find(item=>plantCodeFor(item)===normalized);
+  return plant?.name||normalized;
+};
+const plantNamesFor=(codes,plants)=>{
+  return (Array.isArray(codes)?codes:[codes]).filter(Boolean).map(code=>plantNameFor(code,plants)).join(', ');
+};
+
 function TripForm({open,trip,plants,customers,vehicles,onClose,onSaved}){
   const [form,setForm]=useState(emptyTrip());
   const [errors,setErrors]=useState({});
@@ -447,7 +457,7 @@ function TripForm({open,trip,plants,customers,vehicles,onClose,onSaved}){
     <div className="fleet-form-grid">
      <label>Trip ID<input value={form.tripId} placeholder="System generated" readOnly/></label>
      <label>Trip Date time<input type="datetime-local" value={form.tripDateTime} onChange={e=>set('tripDateTime',e.target.value)}/></label>
-     <label data-trip-field="loadPlants">Load Plant<select multiple className={errors.loadPlants?'fleet-field-invalid':''} value={form.loadPlants} onChange={e=>set('loadPlants',[...e.target.selectedOptions].map(o=>o.value))}>{plants.map(p=><option key={p._id||p.plantId} value={p.plantId||p.name}>{p.plantId||p.name}</option>)}</select>{errors.loadPlants&&<small className="fleet-field-error">{errors.loadPlants}</small>}</label>
+     <label data-trip-field="loadPlants">Load Plant<select className={errors.loadPlants?'fleet-field-invalid':''} value={form.loadPlants?.[0]||''} onChange={e=>set('loadPlants',e.target.value?[e.target.value]:[])}><option value="">Select Plant</option>{plants.map(p=>{const code=plantCodeFor(p);return <option key={p._id||code} value={code}>{p.name||code}</option>})}</select>{errors.loadPlants&&<small className="fleet-field-error">{errors.loadPlants}</small>}</label>
      <label data-trip-field="billToParty">Bill to Party<div className={errors.billToParty?'fleet-field-invalid':''}><CustomerTypeahead customers={customers} fieldName="Bill to Party" value={form.billToParty} onChange={v=>selectCustomer('billToParty',v)}/></div>{errors.billToParty&&<small className="fleet-field-error">{errors.billToParty}</small>}</label>
      <label data-trip-field="shipToParty">Ship to Party<div className={`fleet-same-row ${errors.shipToParty?'fleet-field-invalid':''}`}><CustomerTypeahead customers={customers} fieldName="Ship to Party" value={form.shipToParty} onChange={v=>selectCustomer('shipToParty',v)}/><label className="fleet-same"><input type="checkbox" onChange={e=>{if(e.target.checked){setForm(c=>({...c,shipToParty:c.billToParty}));setErrors(c=>({...c,shipToParty:''}))}}}/> Same</label></div>{errors.shipToParty&&<small className="fleet-field-error">{errors.shipToParty}</small>}</label>
      <label>City<input value={form.city} onChange={e=>set('city',e.target.value)} readOnly/></label>
@@ -545,12 +555,12 @@ function TripBoard({isAdmin,plants,customers,vehicles,user}){
   const downloadClosed=()=>{
    const closed=trips.filter(t=>t.status==='Closed Trip');
    if(!closed.length)return showToast('No closed trips to export','error');
-   const headers=['Trip ID','Trip Date time','Bill to Party','Ship to Party','City','DO Number','DO Date time','Vehicle Number','Driver Name','Invoice No','CN No','CN Date','E-waybill No','Qty-CV','Weight MT','Assign Odometer KM','Trip end odometer','Distance','Load complete Date time','Out Date time','Customer Report Date time','Delivered Date time','Plant Report Date time','POD Hour','TAT Hour','Trip Hour','Actual Delivered Qty-CV','Return Qty'];
+   const headers=['Trip ID','Trip Date time','Load Plant','Bill to Party','Ship to Party','City','DO Number','DO Date time','Vehicle Number','Driver Name','Invoice No','CN No','CN Date','E-waybill No','Qty-CV','Weight MT','Assign Odometer KM','Trip end odometer','Distance','Load complete Date time','Out Date time','Customer Report Date time','Delivered Date time','Plant Report Date time','POD Hour','TAT Hour','Trip Hour','Actual Delivered Qty-CV','Return Qty'];
    const rowsClosed=closed.map(t=>{
     const diff=(end,start)=>{if(!end||!start)return '';const mins=Math.max(0,Math.round((new Date(end)-new Date(start))/60000));return `${String(Math.floor(mins/60)).padStart(2,'0')}:${String(mins%60).padStart(2,'0')}`};
     const distance=t.tripEndOdometer&&t.assignOdometer?Number(t.tripEndOdometer)-Number(t.assignOdometer):'';
     const returnQty=distance<0?'':Math.max(0,Number(t.loadQuantity||0)-Number(t.deliveredQuantity||0));
-    return [t.tripId,t.tripDateTime,t.billToParty,t.shipToParty,t.city,doText(t),doDateText(t),t.vehicleNumber,t.driverName,t.invoiceNumber,t.cnNumber,t.cnDate,t.ewaybillNumber,t.loadQuantity,t.loadWeight,t.assignOdometer,t.tripEndOdometer,distance,t.loadCompleteDateTime,t.outDateTime,t.customerReportDateTime,t.deliveredDateTime,t.plantReportDateTime,diff(t.customerReportDateTime,t.deliveryOrders?.[0]?.dateTime),diff(t.deliveredDateTime,t.deliveryOrders?.[0]?.dateTime),diff(t.plantReportDateTime,t.loadCompleteDateTime),t.deliveredQuantity,returnQty];
+    return [t.tripId,t.tripDateTime,plantNamesFor(t.loadPlants,plants),t.billToParty,t.shipToParty,t.city,doText(t),doDateText(t),t.vehicleNumber,t.driverName,t.invoiceNumber,t.cnNumber,t.cnDate,t.ewaybillNumber,t.loadQuantity,t.loadWeight,t.assignOdometer,t.tripEndOdometer,distance,t.loadCompleteDateTime,t.outDateTime,t.customerReportDateTime,t.deliveredDateTime,t.plantReportDateTime,diff(t.customerReportDateTime,t.deliveryOrders?.[0]?.dateTime),diff(t.deliveredDateTime,t.deliveryOrders?.[0]?.dateTime),diff(t.plantReportDateTime,t.loadCompleteDateTime),t.deliveredQuantity,returnQty];
    });
    const wb=XLSX.utils.book_new();const ws=XLSX.utils.aoa_to_sheet([headers,...rowsClosed]);XLSX.utils.book_append_sheet(wb,ws,'Closed Trips');XLSX.writeFile(wb,`Closed_Trips_${today}.xls`,{bookType:'biff8'});
   };
@@ -559,11 +569,11 @@ function TripBoard({isAdmin,plants,customers,vehicles,user}){
   if(tab==='Assign Trip'){
    tableRows=[];
   }else if(tab==='Closed Trip'){
-   headers=['Trip ID','Trip Date time','Bill to Party','Ship to Party/ City','DO Number','DO Date time','Vehicle Number','Driver Name','Invoice No','CN No/CN Date','E-waybill No','Qty-CV','Weight MT','Assign Odometer KM','Trip end odometer','Distance','Load complete','Out','Customer Report','Delivered','Plant Report','POD Hour','TAT Hour','Trip Hour','Actual Delivered Qty-CV','Return Qty','Action'];
+   headers=['Trip ID','Trip Date time','Load Plant','Bill to Party','Ship to Party/ City','DO Number','DO Date time','Vehicle Number','Driver Name','Invoice No','CN No/CN Date','E-waybill No','Qty-CV','Weight MT','Assign Odometer KM','Trip end odometer','Distance','Load complete','Out','Customer Report','Delivered','Plant Report','POD Hour','TAT Hour','Trip Hour','Actual Delivered Qty-CV','Return Qty','Action'];
    tableRows=rows.map(t=>{
     const mins=(end,start)=>{if(!end||!start)return '';const m=Math.max(0,Math.round((new Date(end)-new Date(start))/60000));return `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`};
     const distance=t.tripEndOdometer&&t.assignOdometer?Number(t.tripEndOdometer)-Number(t.assignOdometer):'';
-    return [t.tripId,t.tripDateTime,t.billToParty,`${t.shipToParty||'-'} / ${t.city||'-'}`,doText(t),doDateText(t),t.vehicleNumber,t.driverName,t.invoiceNumber,`${t.cnNumber||'-'} / ${t.cnDate?new Date(t.cnDate).toLocaleDateString('en-IN'):'-'}`,t.ewaybillNumber,t.loadQuantity,t.loadWeight,t.assignOdometer,t.tripEndOdometer,distance,t.loadCompleteDateTime?t.loadCompleteDateTime:'-',t.outDateTime?t.outDateTime:'-',t.customerReportDateTime?t.customerReportDateTime:'-',t.deliveredDateTime?t.deliveredDateTime:'-',t.plantReportDateTime?t.plantReportDateTime:'-',mins(t.customerReportDateTime,t.deliveryOrders?.[0]?.dateTime),mins(t.deliveredDateTime,t.deliveryOrders?.[0]?.dateTime),mins(t.plantReportDateTime,t.loadCompleteDateTime),t.deliveredQuantity,Math.max(0,Number(t.loadQuantity||0)-Number(t.deliveredQuantity||0)),isAdmin?actionButtons(t,[{label:'Edit',variant:'blue',run:openEdit},{label:'Delete',variant:'red',run:t=>{setDeleteTrip(t);setDeleteText('')}}]):null];
+    return [t.tripId,t.tripDateTime,plantNamesFor(t.loadPlants,plants),t.billToParty,`${t.shipToParty||'-'} / ${t.city||'-'}`,doText(t),doDateText(t),t.vehicleNumber,t.driverName,t.invoiceNumber,`${t.cnNumber||'-'} / ${t.cnDate?new Date(t.cnDate).toLocaleDateString('en-IN'):'-'}`,t.ewaybillNumber,t.loadQuantity,t.loadWeight,t.assignOdometer,t.tripEndOdometer,distance,t.loadCompleteDateTime?t.loadCompleteDateTime:'-',t.outDateTime?t.outDateTime:'-',t.customerReportDateTime?t.customerReportDateTime:'-',t.deliveredDateTime?t.deliveredDateTime:'-',t.plantReportDateTime?t.plantReportDateTime:'-',mins(t.customerReportDateTime,t.deliveryOrders?.[0]?.dateTime),mins(t.deliveredDateTime,t.deliveryOrders?.[0]?.dateTime),mins(t.plantReportDateTime,t.loadCompleteDateTime),t.deliveredQuantity,Math.max(0,Number(t.loadQuantity||0)-Number(t.deliveredQuantity||0)),isAdmin?actionButtons(t,[{label:'Edit',variant:'blue',run:openEdit},{label:'Delete',variant:'red',run:t=>{setDeleteTrip(t);setDeleteText('')}}]):null];
    });
   }else{
    tableRows=rows.map(t=>{

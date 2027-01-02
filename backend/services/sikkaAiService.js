@@ -841,7 +841,13 @@ async function answerProjectWideQuestion(query,{models=M,now=new Date(),permissi
   if(from&&to)mongoFilter.tripDateTime={$gte:from,$lte:to};
   const vehicleNumber=extractVehicleNumber(query);
   if(vehicleNumber)mongoFilter.vehicleNumber=normalizeVehicleNumber(vehicleNumber);
-  const tripRecords=await models.Trip.find(mongoFilter).sort({tripDateTime:-1}).limit(100).lean();
+  const [tripRecords,plants]=await Promise.all([
+   models.Trip.find(mongoFilter).sort({tripDateTime:-1}).limit(100).lean(),
+   typeof models.Plant?.find==='function'?models.Plant.find({}).select('plantId code name').lean():Promise.resolve([])
+  ]);
+  const plantNames=new Map((plants||[]).map(plant=>[
+   String(plant.plantId||plant.code||plant.name||'').trim(),plant.name||String(plant.plantId||plant.code||plant.name||'').trim()
+  ]));
   const partyMatch=tripRecords.filter(trip=>{
    if(!/\b(son|sons|agarwal|party|customer)\b/.test(text)&&!/[A-Z]/.test(query))return true;
    const haystack=normalizeText(`${trip.shipToParty||''} ${trip.billToParty||''} ${trip.city||''}`);
@@ -865,7 +871,7 @@ async function answerProjectWideQuestion(query,{models=M,now=new Date(),permissi
    };
    return {
     tripId:trip.tripId||'',tripDateTime:trip.tripDateTime||null,status:trip.status||'',
-    vehicleNumber:trip.vehicleNumber||'',driverName:trip.driverName||'',loadPlants:(trip.loadPlants||[]).join(', '),
+    vehicleNumber:trip.vehicleNumber||'',driverName:trip.driverName||'',loadPlants:(trip.loadPlants||[]).map(code=>plantNames.get(String(code||'').trim())||String(code||'')).join(', '),
     billToParty:trip.billToParty||'',shipToParty:trip.shipToParty||'',doNumber:(trip.deliveryOrders||[]).map(d=>d.number).join(', '),
     doDateTime:diffStart||null,invoiceNumber:trip.invoiceNumber||'',cnNumber:trip.cnNumber||'',ewaybillNumber:trip.ewaybillNumber||'',
     loadQuantity:trip.loadQuantity??'',loadWeight:trip.loadWeight??'',distance,tatTime:duration(trip.deliveredDateTime,diffStart),

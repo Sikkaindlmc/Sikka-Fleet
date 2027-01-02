@@ -2269,7 +2269,17 @@ app.get('/api/trip-report',auth,async(req,res)=>{
  const vehicles=splitValues(req.query.vehicles),parties=splitValues(req.query.shipToParty);
  if(vehicles.length)query.vehicleNumber={$in:vehicles.map(normalizeVehicleNumber)};
  if(parties.length)query.shipToParty={$in:parties};
- const trips=await M.Trip.find(query).sort({tripDateTime:-1}).lean();
+ const [trips,plants]=await Promise.all([
+  M.Trip.find(query).sort({tripDateTime:-1}).lean(),
+  M.Plant.find({}).select('plantId code name').lean()
+ ]);
+ const plantNameByCode=new Map(plants.map(plant=>[
+  String(plant.plantId||plant.code||plant.name||'').trim(),plant.name||String(plant.plantId||plant.code||plant.name||'').trim()
+ ]));
+ const plantNameList=codes=> (Array.isArray(codes)?codes:[codes]).filter(Boolean).map(code=>{
+  const key=String(code||'').trim();
+  return plantNameByCode.get(key)||key;
+ }).join(', ');
  const search=String(req.query.search||'').trim().toLowerCase();
  const formatDuration=(end,start)=>{
   if(!end||!start)return '';
@@ -2289,7 +2299,7 @@ app.get('/api/trip-report',auth,async(req,res)=>{
   const row={
    tripIdDateTime:trip.tripDateTime?new Date(trip.tripDateTime).toISOString():`${trip.tripId||''}`,
    tripId:trip.tripId||'',tripDateTime:trip.tripDateTime||null,
-   plantName:(trip.loadPlants||[]).join(', ')||'',billToParty:trip.billToParty||'',shipToParty:trip.shipToParty||'',city:trip.city||'',
+   plantName:plantNameList(trip.loadPlants),billToParty:trip.billToParty||'',shipToParty:trip.shipToParty||'',city:trip.city||'',
    doNumber:doNumbers,doDateTime:doDateTimes,vehicleNumber:trip.vehicleNumber||'',driverName:trip.driverName||'',driverMobile:trip.mobile||'',
    invoiceNo:trip.invoiceNumber||'',cnNo:trip.cnNumber||'',cnDate:trip.cnDate||null,ewaybillNo:trip.ewaybillNumber||'',
    qtyCv:trip.loadQuantity??'',weightMt:trip.loadWeight??'',assignOdometer:trip.assignOdometer??'',tripEndOdometer:trip.tripEndOdometer??'',
