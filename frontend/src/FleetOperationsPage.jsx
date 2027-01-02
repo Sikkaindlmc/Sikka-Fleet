@@ -369,6 +369,14 @@ const plantNamesFor=(codes,plants)=>{
   return (Array.isArray(codes)?codes:[codes]).filter(Boolean).map(code=>plantNameFor(code,plants)).join(', ');
 };
 
+const istDateKey=value=>{
+  const date=new Date(value||Date.now());
+  if(Number.isNaN(date.getTime()))return '';
+  const parts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(date);
+  const values=Object.fromEntries(parts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+};
+
 function TripForm({open,trip,plants,customers,vehicles,onClose,onSaved}){
   const [form,setForm]=useState(emptyTrip());
   const [errors,setErrors]=useState({});
@@ -514,6 +522,12 @@ function TripBoard({isAdmin,plants,customers,vehicles,user}){
   const [podQty,setPodQty]=useState('');
   const [podReason,setPodReason]=useState('');
   const [plantEndOdometer,setPlantEndOdometer]=useState('');
+  const [fromDate,setFromDate]=useState(()=>{
+   const today=istDateKey(new Date());
+   return `${today.slice(0,7)}-01`;
+  });
+  const [toDate,setToDate]=useState(()=>istDateKey(new Date()));
+  const [tripSearch,setTripSearch]=useState('');
   const authorizedTripTabs=isAdmin||!user||user.permissions?.tripBoard?.tabs?.['Trip Board']?.view===true?tripTabs:[];
   const load=async()=>{try{setTrips((await axios.get('/trips')).data)}catch(error){showToast(error.response?.data?.error||'Trips could not be loaded','error')}};
   useEffect(()=>{load()},[]);
@@ -544,16 +558,43 @@ function TripBoard({isAdmin,plants,customers,vehicles,user}){
    if(new Date(`${extendDate}T00:00:00`)<=today)return showToast('Select a future date','error');
    if(await updateTrip(extendTrip,{ewaybillExpiry:extendDate}))setExtendTrip(null);
   };
-  const rows=trips.filter(trip=>trip.status===tab);
+  const statusRows=trips.filter(trip=>trip.status===tab);
+  const matchesTripSearch=(trip,search)=>{
+   const query=String(search||'').trim().toLowerCase();
+   if(!query)return true;
+   const values=[
+    trip.tripId,trip.tripDateTime,trip.shipToParty,trip.city,
+    ...((trip.deliveryOrders||[]).map(order=>[order.number,order.dateTime]).flat()),
+    trip.vehicleNumber,trip.driverName,trip.mobile,trip.invoiceNumber,
+    trip.invoiceDate,trip.cnNumber,trip.cnDate,trip.ewaybillNumber,
+    trip.ewaybillExpiry,trip.loadQuantity,trip.loadWeight,
+    trip.assignOdometer,trip.tripEndOdometer,trip.loadCompleteDateTime,
+    trip.outDateTime,trip.customerReportDateTime,trip.deliveredDateTime,
+    trip.plantReportDateTime,trip.billToParty,
+    plantNamesFor(trip.loadPlants,plants),
+    trip.deliveredQuantity,trip.returnQuantity,trip.podShortExcess,trip.podReason,
+    trip.status
+   ];
+   return values.some(value=>{
+    if(value===null||value===undefined)return false;
+    if(typeof value==='string'||typeof value==='number')return String(value).toLowerCase().includes(query);
+    return String(new Date(value)).toLowerCase().includes(query);
+   });
+  };
+  const rows=statusRows.filter(trip=>{
+   const tripDate=istDateKey(trip.tripDateTime);
+   const inRange=(!fromDate||tripDate>=fromDate)&&(!toDate||tripDate<=toDate);
+   return inRange&&matchesTripSearch(trip,tripSearch);
+  });
   const doText=trip=>trip.deliveryOrders?.map(d=>d.number).filter(Boolean).join(', ')||'-';
   const doDateText=trip=>trip.deliveryOrders?.map(d=>d.dateTime?new Date(d.dateTime).toLocaleString('en-IN'):'-').join(', ')||'-';
-  const today=new Date().toISOString().slice(0,10);
+  const today=istDateKey(new Date());
   const expired=(trip)=>trip.ewaybillExpiry&&String(trip.ewaybillExpiry).slice(0,10)<=today;
   const actionButtons=(trip,actions)=>{
    return <div className="fleet-row-actions">{actions.map(action=><Button key={action.label} variant={action.variant||'blue'} disabled={action.disabled?action.disabled(trip):false} onClick={()=>action.run(trip)}>{action.label}</Button>)}</div>
   };
   const downloadClosed=()=>{
-   const closed=trips.filter(t=>t.status==='Closed Trip');
+   const closed=rows.filter(t=>t.status==='Closed Trip');
    if(!closed.length)return showToast('No closed trips to export','error');
    const headers=['Trip ID','Trip Date time','Load Plant','Bill to Party','Ship to Party','City','DO Number','DO Date time','Vehicle Number','Driver Name','Invoice No','CN No','CN Date','E-waybill No','Qty-CV','Weight MT','Assign Odometer KM','Trip end odometer','Distance','Load complete Date time','Out Date time','Customer Report Date time','Delivered Date time','Plant Report Date time','POD Hour','TAT Hour','Trip Hour','Actual Delivered Qty-CV','Return Qty'];
    const rowsClosed=closed.map(t=>{
@@ -591,7 +632,13 @@ function TripBoard({isAdmin,plants,customers,vehicles,user}){
   return <>
    <div className="fleet-page-head"><div><p className="fleet-eyebrow">Operations</p><h1>Trip Board</h1></div>{tab==='Closed Trip'?<Button variant="ghost" onClick={downloadClosed}><Download size={16}/> Download Excel</Button>:tab==='Assign Trip'?<Button variant="green" onClick={()=>{setEditTrip(null);setFormOpen(true)}}><Plus size={16}/> Assign Trip</Button>:null}</div>
    <div className="fleet-tabs fleet-scroll-tabs">{authorizedTripTabs.map(t=><Button key={t} variant={tab===t?'blue':'ghost'} onClick={()=>setTab(t)}>{t}</Button>)}</div>
-   {tab==='Assign Trip'?<div className="fleet-empty-state"><TruckIcon/><h2>Assign a new trip</h2><p>Use the Assign Trip button to create a trip. Saved trips move to Load Status.</p></div>:<div className="fleet-table-wrap"><table><thead><tr>{headers.map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{tableRows.map((row,i)=><tr key={i}>{row.map((cell,j)=><td key={j}>{cell}</td>)}</tr>)}</tbody></table>{!tableRows.length&&<div className="fleet-empty">No trips in {tab}</div>}</div>}
+   <div className="fleet-trip-filters">
+    <label>From Date<input type="date" value={fromDate} max={toDate||undefined} onChange={e=>{const value=e.target.value;setFromDate(value);if(toDate&&value&&value>toDate)setToDate(value)}}/></label>
+    <label>To Date<input type="date" value={toDate} min={fromDate||undefined} onChange={e=>setToDate(e.target.value)}/></label>
+    <label className="fleet-trip-search">Search<input type="search" value={tripSearch} onChange={e=>setTripSearch(e.target.value)} placeholder="Search any text..."/></label>
+    <Button variant="ghost" onClick={()=>{const today=istDateKey(new Date());setFromDate(`${today.slice(0,7)}-01`);setToDate(today);setTripSearch('')}}>Reset</Button>
+   </div>
+   {tab==='Assign Trip'?<div className="fleet-empty-state"><TruckIcon/><h2>Assign a new trip</h2><p>Use the Assign Trip button to create a trip. Saved trips move to Load Status.</p></div>:<div className="fleet-table-wrap"><table><thead><tr>{headers.map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{tableRows.map((row,i)=><tr key={i}>{row.map((cell,j)=><td key={j}>{cell}</td>)}</tr>)}</tbody></table>{!tableRows.length&&<div className="fleet-empty">No trips found</div>}</div>}
    <TripForm open={formOpen} trip={editTrip} plants={plants} customers={customers} vehicles={vehicles} onClose={()=>setFormOpen(false)} onSaved={async()=>{await load();if(!editTrip)setTab('Load Status')}}/>
    <ConfirmPopup open={popup==='load'||popup==='out'||popup==='customer'||popup==='delivered'||popup==='plant'} title={popup==='load'?'Load Complete':popup==='out'?'Out':popup==='customer'?'Customer Report':popup==='delivered'?'Delivered':'Plant Report'} trip={popupTrip} onClose={()=>setPopup(null)} onConfirm={confirmPopup} field label={popup==='load'?'Load Complete Date time':popup==='out'?'Out Date time':popup==='customer'?'Customer Reporting Date time':popup==='delivered'?'Delivered Date time':'Plant Report Date time'} extraFields={popup==='plant'?[{key:'endOdometer',label:'Trip End Odometer',type:'number',value:plantEndOdometer,onChange:setPlantEndOdometer},{key:'distance',label:'Distance KM',value:plantEndOdometer&&popupTrip?.assignOdometer?String(Number(plantEndOdometer)-Number(popupTrip.assignOdometer)):'' ,onChange:()=>{}}]:[]} />
    <Modal open={popup==='pod'} title="POD Status" onClose={()=>setPopup(null)}>
