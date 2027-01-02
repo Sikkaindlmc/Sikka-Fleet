@@ -4,13 +4,17 @@ const {GPS_PROVIDERS}=require('./services/gpsProviders');
 
 const pagePermissionSchema=new mongoose.Schema({
   view:{type:Boolean,default:false},
-  edit:{type:Boolean,default:false}
+  edit:{type:Boolean,default:false},
+  tabs:{type:mongoose.Schema.Types.Mixed,default:{}}
 },{_id:false});
 
 const permissionSchema = new mongoose.Schema({
   dashboard:{type:pagePermissionSchema,default:()=>({view:true,edit:false})},
   vehicleRegistry:{type:pagePermissionSchema,default:()=>({})},
   plant:{type:pagePermissionSchema,default:()=>({})},
+  registryHub:{type:pagePermissionSchema,default:()=>({})},
+  tripBoard:{type:pagePermissionSchema,default:()=>({})},
+  report:{type:pagePermissionSchema,default:()=>({})},
   gpsTrack:{type:pagePermissionSchema,default:()=>({})},
   users:{type:pagePermissionSchema,default:()=>({})},
   cctv:{type:pagePermissionSchema,default:()=>({})},

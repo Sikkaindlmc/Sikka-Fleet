@@ -624,6 +624,43 @@ test('lists expiry records by least remaining days and denies registry details w
  assert.equal(queried,false);
 });
 
+test('answers running trip enquiries from actual Trip Board records',async()=>{
+ const answer=await service.answerQuestion('How many trips are running today?',{
+  models:makeModels({
+   Trip:{find:()=>chain([{tripId:'T1',status:'Transit Status',vehicleNumber:'UP14GT0300',tripDateTime:new Date('2026-11-22T04:30:00.000Z')}])}
+  }),permissions:{tripBoard:true,report:true},now
+ });
+ assert.equal(answer.type,'projectRecords');
+ assert.equal(answer.source,'Trip Board');
+ assert.equal(answer.rows.length,1);
+ assert.equal(answer.rows[0].tripId,'T1');
+});
+
+test('partial vehicle fragments ask for one of several matches',async()=>{
+ const answer=await service.answerQuestion('0300 kahan hai?',{
+  models:makeModels({
+   Vehicle:{find:()=>chain([{vehicleNumber:'UP14GT0300'},{vehicleNumber:'HR55GT0300'}])}
+  }),permissions:{vehicleRegistry:true,gpsTrack:true},now
+ });
+ assert.equal(answer.type,'vehiclePrompt');
+ assert.deepEqual(answer.suggestions.map(row=>row.vehicleNumber),['UP14GT0300','HR55GT0300']);
+});
+
+test('dashboard counts come from actual database collections',async()=>{
+ const answer=await service.answerQuestion('Show dashboard counts',{
+  models:{
+   Vehicle:{countDocuments:async()=>23},
+   Trip:{countDocuments:async filter=>filter?.status==='Closed Trip'?8:filter?.status?15:40},
+   Plant:{countDocuments:async()=>4},
+   Customer:{countDocuments:async()=>12}
+  },
+  permissions:{dashboard:true},now
+ });
+ assert.equal(answer.type,'projectRecords');
+ assert.equal(answer.source,'Dashboard');
+ assert.ok(answer.rows.some(row=>row.metric==='Registered Vehicles'&&row.count===23));
+});
+
 test('daily retention deletes only GPS and completed plant history older than 60 days',async()=>{
  const filters=[];
  const logs={info(){},error(){}};

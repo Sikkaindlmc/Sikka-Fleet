@@ -210,6 +210,27 @@ function CustomerForm({open,customer,plants,onClose,onSaved}){
  </Modal>
 }
 
+function VehicleTypeahead({vehicles,value,onChange}){
+ const [open,setOpen]=useState(false);
+ const [highlight,setHighlight]=useState(0);
+ const normalized=normalizeTripVehicle(value);
+ const matches=useMemo(()=>{
+  return vehicles.map(v=>normalizeTripVehicle(v.vehicleNumber||v)).filter(Boolean)
+   .filter(v=>!normalized||v.includes(normalized)).slice(0,10);
+ },[vehicles,normalized]);
+ const select=vehicle=>{onChange(normalizeTripVehicle(vehicle));setOpen(false)};
+ return <div className="customer-typeahead">
+  <input value={value} onChange={e=>{onChange(normalizeTripVehicle(e.target.value));setOpen(true);setHighlight(0)}} onFocus={()=>setOpen(true)}
+   onKeyDown={e=>{
+    if(e.key==='ArrowDown'){e.preventDefault();setHighlight(h=>Math.min(h+1,Math.max(matches.length-1,0)))}
+    if(e.key==='ArrowUp'){e.preventDefault();setHighlight(h=>Math.max(h-1,0))}
+    if(e.key==='Enter'&&matches[highlight]){e.preventDefault();select(matches[highlight])}
+   }} aria-label="Vehicle Number"/>
+  {open&&value&&matches.length===0&&<div className="customer-options"><button type="button" onMouseDown={e=>e.preventDefault()} disabled>No registered vehicle found. Please check Vehicle Registry.</button></div>}
+  {open&&matches.length>0&&<div className="customer-options">{matches.map((vehicle,index)=><button type="button" key={vehicle} className={index===highlight?'active':''} onMouseDown={e=>e.preventDefault()} onClick={()=>select(vehicle)}>{vehicle}</button>)}</div>}
+ </div>
+}
+
 function CustomerTypeahead({customers,fieldName,value,onChange}){
  const [open,setOpen]=useState(false);
  const [highlight,setHighlight]=useState(0);
@@ -338,7 +359,7 @@ const emptyTrip=()=>({
   ewaybillExpiry:tomorrowIst(),assignOdometer:''
 });
 
-function TripForm({open,trip,plants,customers,onClose,onSaved}){
+function TripForm({open,trip,plants,customers,vehicles,onClose,onSaved}){
   const [form,setForm]=useState(emptyTrip());
   const [errors,setErrors]=useState({});
   useEffect(()=>{
@@ -431,7 +452,7 @@ function TripForm({open,trip,plants,customers,onClose,onSaved}){
      <label data-trip-field="shipToParty">Ship to Party<div className={`fleet-same-row ${errors.shipToParty?'fleet-field-invalid':''}`}><CustomerTypeahead customers={customers} fieldName="Ship to Party" value={form.shipToParty} onChange={v=>selectCustomer('shipToParty',v)}/><label className="fleet-same"><input type="checkbox" onChange={e=>{if(e.target.checked){setForm(c=>({...c,shipToParty:c.billToParty}));setErrors(c=>({...c,shipToParty:''}))}}}/> Same</label></div>{errors.shipToParty&&<small className="fleet-field-error">{errors.shipToParty}</small>}</label>
      <label>City<input value={form.city} onChange={e=>set('city',e.target.value)} readOnly/></label>
      <label>Postal code<input value={form.postalCode} onChange={e=>set('postalCode',e.target.value)} readOnly/></label>
-     <label data-trip-field="vehicleNumber">Vehicle Number<input className={errors.vehicleNumber?'fleet-field-invalid':''} value={form.vehicleNumber} onChange={e=>set('vehicleNumber',e.target.value)}/>{errors.vehicleNumber&&<small className="fleet-field-error">{errors.vehicleNumber}</small>}</label>
+     <label data-trip-field="vehicleNumber">Vehicle Number<div className={errors.vehicleNumber?'fleet-field-invalid':''}><VehicleTypeahead vehicles={vehicles} value={form.vehicleNumber} onChange={v=>set('vehicleNumber',v)}/></div>{errors.vehicleNumber&&<small className="fleet-field-error">{errors.vehicleNumber}</small>}</label>
      <label>Driver Name<input value={form.driverName} onChange={e=>set('driverName',e.target.value)}/></label>
      <label>Mobile<input value={form.mobile} onChange={e=>set('mobile',e.target.value)}/></label>
      <label data-trip-field="cnNumber">CN Number<input className={errors.cnNumber?'fleet-field-invalid':''} value={form.cnNumber} onChange={e=>set('cnNumber',e.target.value)}/>{errors.cnNumber&&<small className="fleet-field-error">{errors.cnNumber}</small>}</label>
@@ -469,9 +490,9 @@ function ConfirmPopup({open,title,trip,onClose,onConfirm,field,label,extraFields
   </Modal>
 }
 
-function TripBoard({isAdmin,plants,customers}){
+function TripBoard({isAdmin,plants,customers,vehicles,user}){
   const [trips,setTrips]=useState([]);
-  const [tab,setTab]=useState('Load Status');
+  const [tab,setTab]=useState(()=>isAdmin||!user||user.permissions?.tripBoard?.tabs?.['Trip Board']?.view?'Load Status':'');
   const [formOpen,setFormOpen]=useState(false);
   const [editTrip,setEditTrip]=useState(null);
   const [popup,setPopup]=useState(null);
@@ -483,8 +504,10 @@ function TripBoard({isAdmin,plants,customers}){
   const [podQty,setPodQty]=useState('');
   const [podReason,setPodReason]=useState('');
   const [plantEndOdometer,setPlantEndOdometer]=useState('');
+  const authorizedTripTabs=isAdmin||!user||user.permissions?.tripBoard?.tabs?.['Trip Board']?.view===true?tripTabs:[];
   const load=async()=>{try{setTrips((await axios.get('/trips')).data)}catch(error){showToast(error.response?.data?.error||'Trips could not be loaded','error')}};
   useEffect(()=>{load()},[]);
+  useEffect(()=>{if(!isAdmin&&authorizedTripTabs.length&&!authorizedTripTabs.includes(tab))setTab(authorizedTripTabs[0])},[isAdmin,tab,user]);
   const openEdit=trip=>{setEditTrip(trip);setFormOpen(true)};
   const updateTrip=async(trip,body)=>{
    try{await axios.put(`/trips/${trip._id}`,body);showToast('Trip updated');await load();return true}catch(error){showToast(error.response?.data?.error||'Trip could not be updated','error');return false}
@@ -557,9 +580,9 @@ function TripBoard({isAdmin,plants,customers}){
   }
   return <>
    <div className="fleet-page-head"><div><p className="fleet-eyebrow">Operations</p><h1>Trip Board</h1></div>{tab==='Closed Trip'?<Button variant="ghost" onClick={downloadClosed}><Download size={16}/> Download Excel</Button>:tab==='Assign Trip'?<Button variant="green" onClick={()=>{setEditTrip(null);setFormOpen(true)}}><Plus size={16}/> Assign Trip</Button>:null}</div>
-   <div className="fleet-tabs fleet-scroll-tabs">{tripTabs.map(t=><Button key={t} variant={tab===t?'blue':'ghost'} onClick={()=>setTab(t)}>{t}</Button>)}</div>
+   <div className="fleet-tabs fleet-scroll-tabs">{authorizedTripTabs.map(t=><Button key={t} variant={tab===t?'blue':'ghost'} onClick={()=>setTab(t)}>{t}</Button>)}</div>
    {tab==='Assign Trip'?<div className="fleet-empty-state"><TruckIcon/><h2>Assign a new trip</h2><p>Use the Assign Trip button to create a trip. Saved trips move to Load Status.</p></div>:<div className="fleet-table-wrap"><table><thead><tr>{headers.map(h=><th key={h}>{h}</th>)}</tr></thead><tbody>{tableRows.map((row,i)=><tr key={i}>{row.map((cell,j)=><td key={j}>{cell}</td>)}</tr>)}</tbody></table>{!tableRows.length&&<div className="fleet-empty">No trips in {tab}</div>}</div>}
-   <TripForm open={formOpen} trip={editTrip} plants={plants} customers={customers} onClose={()=>setFormOpen(false)} onSaved={async()=>{await load();if(!editTrip)setTab('Load Status')}}/>
+   <TripForm open={formOpen} trip={editTrip} plants={plants} customers={customers} vehicles={vehicles} onClose={()=>setFormOpen(false)} onSaved={async()=>{await load();if(!editTrip)setTab('Load Status')}}/>
    <ConfirmPopup open={popup==='load'||popup==='out'||popup==='customer'||popup==='delivered'||popup==='plant'} title={popup==='load'?'Load Complete':popup==='out'?'Out':popup==='customer'?'Customer Report':popup==='delivered'?'Delivered':'Plant Report'} trip={popupTrip} onClose={()=>setPopup(null)} onConfirm={confirmPopup} field label={popup==='load'?'Load Complete Date time':popup==='out'?'Out Date time':popup==='customer'?'Customer Reporting Date time':popup==='delivered'?'Delivered Date time':'Plant Report Date time'} extraFields={popup==='plant'?[{key:'endOdometer',label:'Trip End Odometer',type:'number',value:plantEndOdometer,onChange:setPlantEndOdometer},{key:'distance',label:'Distance KM',value:plantEndOdometer&&popupTrip?.assignOdometer?String(Number(plantEndOdometer)-Number(popupTrip.assignOdometer)):'' ,onChange:()=>{}}]:[]} />
    <Modal open={popup==='pod'} title="POD Status" onClose={()=>setPopup(null)}>
     {popupTrip&&<div className="fleet-popup-summary"><div><small>Ship to Party / City</small><b>{popupTrip.shipToParty} / {popupTrip.city}</b></div><div><small>Vehicle Number</small><b>{popupTrip.vehicleNumber}</b></div><div><small>Invoice Qty CV</small><b>{popupTrip.loadQuantity}</b></div><div><small>Weight MT</small><b>{popupTrip.loadWeight}</b></div></div>}
@@ -572,10 +595,12 @@ function TripBoard({isAdmin,plants,customers}){
 }
 
 function TruckIcon(){return <div className="fleet-truck-icon">T</div>}
-export default function FleetOperationsPage({initialPage='data',isAdmin=false,plants=[]}){
+export default function FleetOperationsPage({initialPage='data',isAdmin=false,plants=[],user=null}){
   const [customers,setCustomers]=useState([]);
   const [plantOptions,setPlantOptions]=useState(plants);
+  const [vehicles,setVehicles]=useState([]);
   useEffect(()=>{axios.get('/customers').then(r=>setCustomers(r.data)).catch(()=>setCustomers([]))},[]);
   useEffect(()=>{if(!plantOptions.length)axios.get('/plants').then(r=>setPlantOptions(r.data)).catch(()=>setPlantOptions([]))},[]);
-  return initialPage==='data'?<DataPage isAdmin={isAdmin} plants={plantOptions}/>:<TripBoard isAdmin={isAdmin} plants={plantOptions} customers={customers}/>;
+  useEffect(()=>{axios.get('/vehicles/suggestions').then(r=>setVehicles(Array.isArray(r.data?.vehicles)?r.data.vehicles.map(vehicleNumber=>({vehicleNumber})) :[])).catch(()=>setVehicles([]))},[]);
+  return initialPage==='data'?<DataPage isAdmin={isAdmin} plants={plantOptions}/>:<TripBoard isAdmin={isAdmin} plants={plantOptions} customers={customers} vehicles={vehicles} user={user}/>;
 }

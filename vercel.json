@@ -27,6 +27,6 @@
     }
   ],
   "crons": [
-     {"path":"/api/notification-settings/run-daily","schedule":"30 3 * * *"}
+     {"path":"/api/notification-settings/run-daily","schedule":"30 5 * * *"}
   ]
 }

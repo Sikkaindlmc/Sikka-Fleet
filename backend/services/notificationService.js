@@ -138,6 +138,20 @@ function emailRows(documents){
  return documents.map(doc=>`<tr><td colspan="4">${escapeHtml(doc.displayMessage||notificationLine(doc))}</td></tr>`).join('');
 }
 
+function buildEmailSignatureFooter(){
+ return `
+<div style="margin-top:24px;border-top:1px solid #CBD5E1;padding-top:14px;font-family:Segoe UI,Arial,sans-serif;">
+ <p style="margin:0 0 14px 0;font-size:12px;font-style:italic;color:#94A3B8;">Note: This is a system auto-generated email. Please do not reply.</p>
+ <p style="margin:0 0 8px 0;font-size:14px;font-style:italic;color:#475569;">With Regards,</p>
+ <div aria-label="Sikka AI" style="margin:0 0 4px 0;font-family:Segoe UI,Arial,sans-serif;font-size:22px;font-weight:700;line-height:26px;">
+  <span style="color:#E11D48;">S</span><span style="color:#F97316;">i</span><span style="color:#CA8A04;">k</span><span style="color:#16A34A;">k</span><span style="color:#0891B2;">a</span><span style="color:#2563EB;">A</span><span style="color:#7C3AED;">I</span>
+ </div>
+ <div aria-label="Sikka Fleet" style="font-family:Segoe UI,Arial,sans-serif;font-size:16px;font-weight:700;line-height:20px;">
+  <span style="color:#1D4ED8;">Sikka</span><span style="color:#EA580C;"> Fleet</span>
+ </div>
+</div>`;
+}
+
 function escapeHtml(value){
  return String(value||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');
 }
@@ -174,7 +188,7 @@ async function sendEmailForDocuments(models,recipient,documents,kind='alert',ded
   {label:'16 to 30 days',items:documents.filter(doc=>doc.remaining>=16&&doc.remaining<=30)},
   {label:'Expired / Today',items:documents.filter(doc=>doc.remaining<=0)}
  ].filter(group=>group.items.length);
- const html=`<h2>${title}</h2>${groups.map(group=>`<h3>${group.label}</h3><table border="1" cellpadding="8" cellspacing="0"><tbody>${emailRows(group.items)}</tbody></table>`).join('')}`;
+ const html=`<h2>${title}</h2>${groups.map(group=>`<h3>${group.label}</h3><table border="1" cellpadding="8" cellspacing="0"><tbody>${emailRows(group.items)}</tbody></table>`).join('')}${buildEmailSignatureFooter()}`;
  try{
   const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
   await record(models,{
@@ -267,14 +281,14 @@ async function collectDailyEmailDocuments(models,now=new Date(),since=null){
 }
 
 function buildDailyEmailHtml(documents){
- if(!documents.length)return '<h2>Sikka Fleet - Document Notifications</h2><p>No pending document notifications</p>';
+ if(!documents.length)return `<h2>Sikka Fleet - Document Notifications</h2><p>No pending document notifications</p>${buildEmailSignatureFooter()}`;
  const groups=[
   {label:'Expired',items:documents.filter(doc=>Number(doc.remaining)<0)},
   {label:'Expiring today',items:documents.filter(doc=>Number(doc.remaining)==0)},
   {label:'Within 15 days',items:documents.filter(doc=>Number(doc.remaining)>=1&&Number(doc.remaining)<=15)},
   {label:'16 to 30 days',items:documents.filter(doc=>Number(doc.remaining)>=16&&Number(doc.remaining)<=30)}
  ].filter(group=>group.items.length);
- return `<h2>Sikka Fleet - Document Notifications</h2>${groups.map(group=>`<h3>${group.label}</h3><table border="1" cellpadding="8" cellspacing="0"><thead><tr><th>Vehicle Number</th><th>Document Type</th><th>Expiry Date</th><th>Remaining Days</th></tr></thead><tbody>${group.items.map(doc=>`<tr><td>${escapeHtml(doc.targetName)}</td><td>${escapeHtml(doc.documentType)}</td><td>${escapeHtml(indiaDateLabel(doc.validTo))}</td><td>${doc.remaining}</td></tr>`).join('')}</tbody></table>`).join('')}`;
+ return `<h2>Sikka Fleet - Document Notifications</h2>${groups.map(group=>`<h3>${group.label}</h3><table border="1" cellpadding="8" cellspacing="0"><thead><tr><th>Vehicle Number</th><th>Document Type</th><th>Expiry Date</th><th>Remaining Days</th></tr></thead><tbody>${group.items.map(doc=>`<tr><td>${escapeHtml(doc.targetName)}</td><td>${escapeHtml(doc.documentType)}</td><td>${escapeHtml(indiaDateLabel(doc.validTo))}</td><td>${doc.remaining}</td></tr>`).join('')}</tbody></table>`).join('')}${buildEmailSignatureFooter()}`;
 }
 
 async function runDailyEmail(models,options={}){
@@ -282,7 +296,7 @@ async function runDailyEmail(models,options={}){
  const documents=await collectDailyEmailDocuments(models,now,options.since||null);
  const recipients=await models.NotificationRecipient.find({enabled:true,type:'email'}).lean();
  if(!recipients.length){
-  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:documents.length,scheduledDate:indiaToday(now)};
+  return {sentSms:0,failedSms:0,sentEmail:0,failedEmail:0,documents:documents.length,scheduledDate:indiaToday(now),recipientCount:0,recipients:[]};
  }
  const dateKey=indiaToday(now);
  const transport=createSmtpTransport();
@@ -290,47 +304,49 @@ async function runDailyEmail(models,options={}){
  const html=buildDailyEmailHtml(documents);
  const dedupeKey=`Auto - Daily:${dateKey}:${documents.map(doc=>`${doc.documentKey}:${doc.status}`).sort().join('|')}`;
  let sentEmail=0,failedEmail=0;
+ const recipientResults=[];
  for(const recipient of recipients){
-  if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey))continue;
-  const failedAttempts=models.NotificationDelivery?.countDocuments
-   ?await models.NotificationDelivery.countDocuments({channel:'email',recipientValue:recipient.value,dedupeKey,dateKey,status:'failed'})
-   :0;
-  if(failedAttempts>=3)continue;
-  const attempt=async(attemptNumber)=>{
-   if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey))return;
+  if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey)){
+   recipientResults.push({name:recipient.name||'',email:recipient.value,status:'sent',error:''});
+   continue;
+  }
+  let recipientStatus='failed',recipientError='';
+  for(let attemptNumber=1;attemptNumber<=3;attemptNumber++){
+   if(await deliverySentToday(models,'email',recipient.value,dedupeKey,dateKey)){recipientStatus='sent';break;}
    if(!transport){
+    recipientError='SMTP is not configured';
     await record(models,{
      channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
      kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
      dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
-     message:subject,error:'SMTP is not configured'
+     message:subject,error:recipientError
     });
-     if(attemptNumber<3){const retryTimer=setTimeout(()=>attempt(attemptNumber+1),10*60*1000);retryTimer.unref?.();}
-    return;
+   }else{
+    try{
+     const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
+     await record(models,{
+      channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+      kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+      dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'sent',
+      message:subject,providerMessageId:String(result.messageId||''),sentAt:new Date()
+     });
+     sentEmail++;recipientStatus='sent';recipientError='';break;
+    }catch(error){
+     recipientError=String(error.message||error);
+     await record(models,{
+      channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
+      kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
+      dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
+      message:subject,error:recipientError
+     });
+    }
    }
-   try{
-    const result=await transport.sendMail({from:process.env.SMTP_USER,to:recipient.value,subject,html});
-    await record(models,{
-     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-     kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
-     dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'sent',
-     message:subject,providerMessageId:String(result.messageId||''),sentAt:new Date()
-    });
-    sentEmail++;
-   }catch(error){
-    await record(models,{
-     channel:'email',recipientId:recipient._id,recipientName:recipient.name,recipientValue:recipient.value,
-     kind:'Auto - Daily',dateKey,scheduledDate:dateKey,notificationType:'daily',
-     dedupeKey,documentKeys:documents.map(doc=>doc.documentKey),status:'failed',
-     message:subject,error:String(error.message||error)
-    });
-    failedEmail++;
-    if(attemptNumber<3){const retryTimer=setTimeout(()=>attempt(attemptNumber+1),10*60*1000);retryTimer.unref?.();}
-   }
-  };
-  await attempt(failedAttempts+1);
+   if(attemptNumber<3)await new Promise(resolve=>setTimeout(resolve,30000));
+  }
+  if(recipientStatus==='failed')failedEmail++;
+  recipientResults.push({name:recipient.name||'',email:recipient.value,status:recipientStatus,error:recipientError});
  }
- return {sentSms:0,failedSms:0,sentEmail,failedEmail,documents:documents.length};
+ return {sentSms:0,failedSms:0,sentEmail,failedEmail,documents:documents.length,scheduledDate:dateKey,recipientCount:recipients.length,recipients:recipientResults};
 }
 
 async function runDaily(models,options={}){
@@ -385,14 +401,11 @@ async function runWeekly(models,now=new Date(),options={}){
  async function runSchedulerEvent(models,eventKey,kind,scheduledDate,runner){
   if(!models.NotificationSchedulerRun)return runner();
   const existing=await models.NotificationSchedulerRun.findOne({eventKey}).lean();
-   if(existing?.status==='completed'){
-    const result=await runner();
-    return {...result,skipped:true,reason:'already completed'};
-   }
-  if(existing?.status==='running')return {skipped:true,reason:'already running'};
+  if(existing?.status==='completed')return {skipped:true,reason:'already completed',scheduledDate};
+  if(existing?.status==='running')return {skipped:true,reason:'already running',scheduledDate};
   const locked=await models.NotificationSchedulerRun.findOneAndUpdate(
    {eventKey},
-   {$setOnInsert:{eventKey,kind,scheduledDate,status:'running'},$set:{status:'running',error:'',completedAt:null}},
+   {$setOnInsert:{eventKey,kind,scheduledDate},$set:{status:'running',error:'',completedAt:null}},
    {upsert:true,new:true}
   );
   if(!locked)throw new Error('Could not acquire notification scheduler lock');

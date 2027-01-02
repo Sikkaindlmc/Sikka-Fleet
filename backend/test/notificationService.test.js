@@ -66,6 +66,10 @@ test('daily 11 AM email includes Expiring, Expired, and Updated documents',async
  assert.match(html,/Vehicle Number/);
  assert.match(html,/Document Type/);
  assert.match(html,/Expiry Date/);
+ assert.match(html,/Note: This is a system auto-generated email\. Please do not reply\./);
+ assert.match(html,/With Regards,/);
+ assert.match(html,/Sikka AI/);
+ assert.match(html,/Sikka Fleet/);
  assert.match(html,/Remaining Days/);
  assert.match(html,/UP14AA0001/);
  assert.match(html,/UP14AA0002/);

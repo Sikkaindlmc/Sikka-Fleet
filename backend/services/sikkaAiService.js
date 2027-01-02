@@ -9,6 +9,7 @@ const {getPlantRadiusMeters}=require('./plantGeofence');
 const {GPS_PROVIDERS,vehicleGpsProviders,primaryGpsProvider}=require('./gpsProviders');
 const {normalizeIgnitionStatus}=require('./gpsProviderData');
 const {normalizeVehicleRegistration,validateVehicleRegistration}=require('./vehicleRegistration');
+const liveHistoryService=require('./liveHistoryService');
 
 const DAY_MS=24*60*60*1000;
 const CHAT_TTL_MS=7*DAY_MS;
@@ -250,6 +251,12 @@ function extractVehicleNumber(text){
  return matches.map(normalizeVehicleNumber).find(value=>value.length>=7)||null;
 }
 
+function extractPartialVehicleFragment(text){
+ const normalized=String(text||'').toUpperCase().replace(/[^A-Z0-9]/gi,'');
+ const candidates=normalized.match(/\d{3,4}/g)||[];
+ return candidates.find(value=>value.length>=3)||null;
+}
+
 function durationAt(start,end){
  const milliseconds=Math.max(0,end.getTime()-new Date(start).getTime());
  return {hours:Math.floor(milliseconds/3600000),minutes:Math.floor(milliseconds%3600000/60000)};
@@ -291,7 +298,7 @@ function isCurrentGpsRecord(record,now){
  const gpsTime=new Date(record?.gpsTime).getTime();
  return Boolean(record&&!record.stale&&validCoordinates(record.lat,record.lng)&&
   Number.isFinite(gpsTime)&&gpsTime<=now.getTime()&&
-  now.getTime()-gpsTime<=GPS_SYNC_INTERVAL_MS*2);
+  now.getTime()-gpsTime<=GPS_SYNC_INTERVAL_MS*3);
 }
 
 function latestGpsRecord(records,now){
@@ -814,6 +821,120 @@ function cleanChatQuestion(value){
  return String(value||'').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g,' ');
 }
 
+async function answerProjectWideQuestion(query,{models=M,now=new Date(),permissions,language='en'}){
+ const text=normalizeText(query);
+ const tripIntent=/\b(trip|trips|dispatch|dispatched|delivery|deliveries|pod|tat|invoice|invoices|do number|eway|e way|load plant|ship to party|bill to party)\b/.test(text);
+ if(tripIntent){
+  if(!hasPageAccess(permissions,'tripBoard')&&!hasPageAccess(permissions,'report'))return accessDenied(language,'tripBoard');
+  const dateRequest=parseDateRequest(query,now);
+  let from= dateRequest?.start||null;
+  let to= dateRequest?.endOfRange?dateRequest.end:dateRequest?.end||null;
+  if(/\blast week\b/.test(text)||/\bpichle week\b/.test(text)){
+   const today=fromIstParts(...Object.values(istParts(now)).slice(0,3));
+   from=new Date(today.getTime()-7*DAY_MS);
+   to=new Date(today.getTime()-DAY_MS+86399999);
+  }else if(/\btoday\b/.test(text)||/\baaj\b/.test(text)||/\brunning today\b/.test(text)){
+   from=fromIstParts(istParts(now).year,istParts(now).month,istParts(now).day);
+   to=new Date(from.getTime()+DAY_MS-1);
+  }
+  const mongoFilter={};
+  if(from&&to)mongoFilter.tripDateTime={$gte:from,$lte:to};
+  const vehicleNumber=extractVehicleNumber(query);
+  if(vehicleNumber)mongoFilter.vehicleNumber=normalizeVehicleNumber(vehicleNumber);
+  const tripRecords=await models.Trip.find(mongoFilter).sort({tripDateTime:-1}).limit(100).lean();
+  const partyMatch=tripRecords.filter(trip=>{
+   if(!/\b(son|sons|agarwal|party|customer)\b/.test(text)&&!/[A-Z]/.test(query))return true;
+   const haystack=normalizeText(`${trip.shipToParty||''} ${trip.billToParty||''} ${trip.city||''}`);
+   const tokens=normalizeText(query).split(' ').filter(token=>token.length>3&&!['show','last','week','trip','trips','for','party','customer','all','the','with','from'].includes(token));
+   return !tokens.length||tokens.some(token=>haystack.includes(token));
+  });
+  let rows=partyMatch.length?partyMatch:tripRecords;
+  if(/\brunning\b/.test(text)||/\bpending delivery\b/.test(text)||/\bnot yet dispatched\b/.test(text)||/\bassigned\b/.test(text)){
+   rows=rows.filter(trip=>trip.status!=='Closed Trip');
+  }
+  if(/\bpod\b/.test(text))rows=rows.filter(trip=>trip.status==='e-POD'||trip.status==='Closed Trip');
+  const answerRows=rows.map(trip=>{
+   const end=trip.tripEndOdometer!=null?Number(trip.tripEndOdometer):null;
+   const start=trip.assignOdometer!=null?Number(trip.assignOdometer):null;
+   const distance=end!=null&&start!=null&&end>=start?end-start:'';
+   const diffStart=(trip.deliveryOrders||[])[0]?.dateTime;
+   const duration=(endDate,startDate)=>{
+    if(!endDate||!startDate)return '';
+    const mins=Math.max(0,Math.round((new Date(endDate)-new Date(startDate))/60000));
+    return `${Math.floor(mins/1440)}D ${String(Math.floor((mins%1440)/60)).padStart(2,'0')}H ${String(mins%60).padStart(2,'0')}M`;
+   };
+   return {
+    tripId:trip.tripId||'',tripDateTime:trip.tripDateTime||null,status:trip.status||'',
+    vehicleNumber:trip.vehicleNumber||'',driverName:trip.driverName||'',loadPlants:(trip.loadPlants||[]).join(', '),
+    billToParty:trip.billToParty||'',shipToParty:trip.shipToParty||'',doNumber:(trip.deliveryOrders||[]).map(d=>d.number).join(', '),
+    doDateTime:diffStart||null,invoiceNumber:trip.invoiceNumber||'',cnNumber:trip.cnNumber||'',ewaybillNumber:trip.ewaybillNumber||'',
+    loadQuantity:trip.loadQuantity??'',loadWeight:trip.loadWeight??'',distance,tatTime:duration(trip.deliveredDateTime,diffStart),
+    tripTime:duration(trip.deliveredDateTime,trip.tripDateTime),actualDeliveredQty:trip.deliveredQuantity??'',
+    returnQty:trip.returnQuantity??trip.podReturnQuantity??'',podStatus:trip.status==='Closed Trip'?'Completed':'Pending'
+   };
+  });
+  const countText=language==='hi'?`${answerRows.length} trip रिकॉर्ड मिले।`:`${answerRows.length} trip record(s) found.`;
+  if(!answerRows.length)return answerText(localized(language,'No data found','कोई डेटा नहीं मिला'),'projectRecords',{rows:[],source:'Trip Board'},language);
+  return answerText(countText,'projectRecords',{rows:answerRows,source:'Trip Board',total:answerRows.length},language);
+ }
+
+ const reportIntent=/\b(live history|trip report|stay hour|outside hour|gps signal|tat time|trip time|quantity difference|distance travelled|delivered quantity|return quantity)\b/.test(text);
+ if(reportIntent&&hasPageAccess(permissions,'report')){
+  const dateRequest=parseDateRequest(query,now);
+  if(/\blive history\b/.test(text)||/\bstay hour\b/.test(text)||/\bgps signal\b/.test(text)||/\boutside hour\b/.test(text)){
+   const day=dateRequest?.start||fromIstParts(istParts(now).year,istParts(now).month,istParts(now).day);
+   const report=await liveHistoryService.buildLiveHistory(models,day,day,now);
+   const vehicleNumber=extractVehicleNumber(query);
+   const rows=(report.rows||[]).filter(row=>!vehicleNumber||normalizeVehicleNumber(row.vehicleNumber)===normalizeVehicleNumber(vehicleNumber));
+   return answerText(rows.length?localized(language,`${rows.length} Live History record(s) found.`,`${rows.length} Live History रिकॉर्ड मिले।`):localized(language,'No data found','कोई डेटा नहीं मिला'),'projectRecords',{rows,source:'Live History',total:rows.length},language);
+  }
+  const dateRequest2=parseDateRequest(query,now);
+  const from=dateRequest2?.start||fromIstParts(istParts(now).year,istParts(now).month,istParts(now).day);
+  const to=dateRequest2?.end||new Date(from.getTime()+DAY_MS-1);
+  const trips=await models.Trip.find({tripDateTime:{$gte:from,$lte:to}}).sort({tripDateTime:-1}).lean();
+  const vehicleNumber=extractVehicleNumber(query);
+  const rows=trips.filter(trip=>!vehicleNumber||normalizeVehicleNumber(trip.vehicleNumber)===normalizeVehicleNumber(vehicleNumber)).map(trip=>{
+   const end=Number(trip.tripEndOdometer),start=Number(trip.assignOdometer);
+   const firstDo=(trip.deliveryOrders||[])[0]?.dateTime;
+   const tat=trip.deliveredDateTime&&firstDo?Math.max(0,new Date(trip.deliveredDateTime)-new Date(firstDo)):null;
+   const tripTime=trip.deliveredDateTime&&trip.tripDateTime?Math.max(0,new Date(trip.deliveredDateTime)-new Date(trip.tripDateTime)):null;
+   const formatDiff=millis=>millis==null?'':`${Math.floor(millis/86400000)}D ${String(Math.floor((millis%86400000)/3600000)).padStart(2,'0')}H ${String(Math.floor((millis%3600000)/60000)).padStart(2,'0')}M`;
+   return {tripId:trip.tripId||'',vehicleNumber:trip.vehicleNumber||'',shipToParty:trip.shipToParty||'',deliveredQuantity:trip.deliveredQuantity??'',returnQuantity:trip.returnQuantity??trip.podReturnQuantity??'',quantityDifference:Number.isFinite(Number(trip.loadQuantity))&&Number.isFinite(Number(trip.deliveredQuantity))?Number(trip.loadQuantity)-Number(trip.deliveredQuantity)+(Number(trip.returnQuantity??trip.podReturnQuantity)||0):'',distance:Number.isFinite(end)&&Number.isFinite(start)&&end>=start?end-start:'',tatTime:formatDiff(tat),tripTime:formatDiff(tripTime)};
+  });
+  return answerText(rows.length?localized(language,`${rows.length} Trip Report record(s) found.`,`${rows.length} Trip Report रिकॉर्ड मिले।`):localized(language,'No data found','कोई डेटा नहीं मिला'),'projectRecords',{rows,source:'Trip Report',total:rows.length},language);
+ }
+
+ const registryIntent=/\b(vehicle registry|registered vehicles|all vehicles|all drivers|customers|plants|dashboard|counts|total trips|running trips)\b/.test(text);
+ if(registryIntent&&!/\bhistory\b/.test(text)){
+  if(/\bcustomers?\b/.test(text)){
+   if(!hasPageAccess(permissions,'customerRegistry')&&!hasPageAccess(permissions,'registryHub'))return accessDenied(language,'registryHub');
+   const records=await models.Customer.find({active:true}).sort({customerName:1}).lean();
+   const rows=records.map(item=>({customerName:item.customerName||'',city:item.city||'',state:item.state||'',mobile:item.mobile||''}));
+   return answerText(rows.length?`${rows.length} customer record(s) found.`:'No data found','projectRecords',{rows,source:'Customers',total:rows.length},language);
+  }
+  if(/\bplants?\b/.test(text)&&hasPageAccess(permissions,'plant')){
+   const records=await models.Plant.find({status:'Active'}).sort({name:1}).lean();
+   const rows=records.map(item=>({plantName:item.name||'',plantId:item.plantId||'',address:item.address||'',radius:item.radius||''}));
+   return answerText(rows.length?`${rows.length} active plant record(s) found.`:'No data found','projectRecords',{rows,source:'Plants',total:rows.length},language);
+  }
+  if(/\bregistered vehicles|all vehicles\b/.test(text)&&hasPageAccess(permissions,'vehicleRegistry')){
+   const records=await models.Vehicle.find({}).sort({vehicleNumber:1}).lean();
+   const rows=records.map(item=>({vehicleNumber:item.vehicleNumber||'',status:item.status||'',fleetType:item.fleetType||'',driver:item.driver||'',mobile:item.mobile||'',plant:item.plant||''}));
+   return answerText(rows.length?`${rows.length} registered vehicle record(s) found.`:'No data found','projectRecords',{rows,source:'Vehicle Registry',total:rows.length},language);
+  }
+  if(/\bdashboard|counts|total trips|running trips\b/.test(text)&&hasPageAccess(permissions,'dashboard')){
+   const [vehicles,trips,plants,customers]=await Promise.all([
+    models.Vehicle.countDocuments({}),models.Trip.countDocuments({}),models.Plant.countDocuments({status:'Active'}),models.Customer.countDocuments({active:true})
+   ]);
+   const running=await models.Trip.countDocuments({status:{$ne:'Closed Trip'}});
+   const closed=await models.Trip.countDocuments({status:'Closed Trip'});
+   const rows=[{metric:'Registered Vehicles',count:vehicles},{metric:'Trips',count:trips},{metric:'Running Trips',count:running},{metric:'Closed Trips',count:closed},{metric:'Active Plants',count:plants},{metric:'Active Customers',count:customers}];
+   return answerText('Sikka Fleet dashboard counts retrieved.','projectRecords',{rows,source:'Dashboard',total:rows.length},language);
+  }
+ }
+ return null;
+}
+
 async function answerQuestion(question,{models=M,now=new Date(),previousLanguage,permissions,resolveLocation}={}){
  const query=String(question||'').trim();
  const language=detectLanguage(query,previousLanguage);
@@ -823,13 +944,27 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
  );
  const registryAnswer=await answerVehicleRegistryQuestion(query,{models,now,permissions});
  if(registryAnswer)return registryAnswer;
+ const projectAnswer=await answerProjectWideQuestion(query,{models,now,permissions,language});
+ if(projectAnswer)return projectAnswer;
  const normalized=normalizeText(query);
+ let vehicleNumber=extractVehicleNumber(query);
+ if(!vehicleNumber&&/\b(location|where|kahan|vehicle|gadi|gaadi)\b/.test(normalized)){
+  const fragment=extractPartialVehicleFragment(query);
+  if(fragment&&hasPageAccess(permissions,'vehicleRegistry')){
+   const registered=await models.Vehicle.find({}).select('vehicleNumber').lean();
+   const matches=registered.map(vehicle=>normalizeVehicleNumber(vehicle.vehicleNumber)).filter(number=>number.includes(fragment));
+   if(matches.length===1)vehicleNumber=matches[0];
+   if(matches.length>1)return answerText(
+    localized(language,`Several vehicles match "${fragment}". Please specify one vehicle number.`,`"${fragment}" से कई वाहन मिलते हैं। कृपया पूरा vehicle number लिखें।`),
+    'vehiclePrompt',{suggestions:matches.map(number=>({vehicleNumber:number}))},language
+   );
+  }
+ }
  const dateRequest=parseDateRequest(query,now);
  if(dateRequest.future)return answerText(
   localized(language,FUTURE_HISTORY_REPLY,'भविष्य की GPS हिस्ट्री उपलब्ध नहीं है। Sikka AI केवल वर्तमान GPS जानकारी और पिछले 45 दिनों के वास्तविक ऐतिहासिक रिकॉर्ड दे सकता है।'),
   'future',{},language
  );
- let vehicleNumber=extractVehicleNumber(query);
  const historyQuestion=isHistoryQuestion(query);
  const availabilityQuestion=isAvailabilityQuestion(query);
  const hasPlantWord=/\bplant\b/.test(normalized);
@@ -1215,7 +1350,7 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
   }
   let lastKnown=liveRecord&&liveIsRecent?liveRecord:null;
   if(!lastKnown){
-   const history=await models.VehicleLocationHistory.find({
+    const history=typeof models.VehicleLocationHistory?.find==='function'?await models.VehicleLocationHistory.find({
     $and:[
      {$or:[
       {vehicleNumber:vehicleNumberRegex(vehicle.vehicleNumber)},
@@ -1224,7 +1359,7 @@ async function answerQuestion(question,{models=M,now=new Date(),previousLanguage
      {provider:{$in:GPS_PROVIDERS}},
      {gpsTime:{$gte:cutoff,$lte:now}}
     ]
-   }).sort({gpsTime:-1}).limit(1).lean();
+    }).sort({gpsTime:-1}).limit(1).lean():[];
    lastKnown=history[0]||null;
   }
   if(!live||live.stale){

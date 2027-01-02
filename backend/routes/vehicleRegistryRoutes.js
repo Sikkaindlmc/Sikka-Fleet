@@ -21,7 +21,7 @@ const CERTIFICATE_FIELDS={
  puc:'PUC'
 };
 
-function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}) {
+function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit,hasTabPermission}) {
  const router=express.Router();
  const uploadDirectory=path.join(__dirname,'..','uploads');
  if(process.env.VERCEL!=='1')fs.mkdirSync(uploadDirectory,{recursive:true});
@@ -37,6 +37,15 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
  });
  const viewVehicle=permission('Vehicle Registry','view');
  const editVehicle=permission('Vehicle Registry','edit');
+ const tabAccess=(tab,level='view')=>(req,res,next)=>{
+  if(req.user.isAdmin)return next();
+  if(typeof hasTabPermission==='function'&&hasTabPermission(req.user.perms,'Vehicle Registry',tab,level,req.user.isAdmin))return next();
+  return res.status(403).json({error:'No access'});
+ };
+ const viewVehicleDoc=tabAccess('Vehicle Doc','view');
+ const editVehicleDoc=tabAccess('Vehicle Doc','edit');
+ const viewDriver=tabAccess('Driver Registry','view');
+ const editDriver=tabAccess('Driver Registry','edit');
 
  function saveUploadedFile(file) {
   if (!file) return null;
@@ -161,12 +170,12 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   return duplicate?`Duplicate entry: this DL Number already exists for driver ${duplicate.fullName||duplicate.drivingLicenceNumber}.`:null;
  }
 
- router.get('/vehicle-documents',auth,viewVehicle,async(req,res)=>{
+ router.get('/vehicle-documents',auth,viewVehicleDoc,async(req,res)=>{
   const items=await models.VehicleDocument.find({}).sort({vehicleNumber:1}).lean();
   res.json({items});
  });
 
- router.post('/vehicle-documents',auth,editVehicle,upload.any(),async(req,res)=>{
+ router.post('/vehicle-documents',auth,editVehicleDoc,upload.any(),async(req,res)=>{
   const check=validateVehicleRegistration(req.body.vehicleNumber);
   if (!check.valid) return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
   const vehicleNumber=check.normalized;
@@ -220,7 +229,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   res.status(201).json(document);
  });
 
- router.put('/vehicle-documents/:id',auth,editVehicle,upload.single('file'),async(req,res)=>{
+ router.put('/vehicle-documents/:id',auth,editVehicleDoc,upload.single('file'),async(req,res)=>{
   const document=await models.VehicleDocument.findById(req.params.id);
   if (!document) return res.status(404).json({error:'Vehicle document record not found'});
   const certificateTypeAliases={
@@ -312,7 +321,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   res.json(document);
  });
 
- router.delete('/vehicle-documents/:id',auth,editVehicle,requireAdmin,async(req,res)=>{
+ router.delete('/vehicle-documents/:id',auth,editVehicleDoc,requireAdmin,async(req,res)=>{
   if (req.body.confirmText!=='Delete') return res.status(400).json({error:'Type Delete to confirm vehicle document deletion'});
   const document=await models.VehicleDocument.findById(req.params.id);
   if (!document) return res.status(404).json({error:'Vehicle document record not found'});
@@ -328,11 +337,11 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   res.json({ok:true});
  });
 
- router.get('/drivers',auth,viewVehicle,async(req,res)=>{
+ router.get('/drivers',auth,viewDriver,async(req,res)=>{
   res.json({items:await models.DriverRegister.find({}).sort({fullName:1}).lean()});
  });
 
- router.post('/drivers',auth,editVehicle,upload.single('file'),async(req,res)=>{
+ router.post('/drivers',auth,editDriver,upload.single('file'),async(req,res)=>{
   const transportDates=parseRegistryDatePair(req.body.transportValidFrom,req.body.transportValidTo);
   if (transportDates.error) return res.status(400).json({error:transportDates.error});
   const nonTransportDates=parseRegistryDatePair(req.body.nonTransportValidFrom,req.body.nonTransportValidTo);
@@ -364,7 +373,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   res.status(201).json(driver);
  });
 
- router.put('/drivers/:id',auth,editVehicle,upload.single('file'),async(req,res)=>{
+ router.put('/drivers/:id',auth,editDriver,upload.single('file'),async(req,res)=>{
   const driver=await models.DriverRegister.findById(req.params.id);
   if (!driver) return res.status(404).json({error:'Driver not found'});
   const licenceType=String(req.body.licenceType||'Transport');
@@ -410,7 +419,7 @@ function createVehicleRegistryRouter({models,auth,permission,requireAdmin,audit}
   res.json(driver);
  });
 
- router.delete('/drivers/:id',auth,editVehicle,requireAdmin,async(req,res)=>{
+ router.delete('/drivers/:id',auth,editDriver,requireAdmin,async(req,res)=>{
   if (req.body.confirmText!=='Delete') return res.status(400).json({error:'Type Delete to confirm driver deletion'});
   const driver=await models.DriverRegister.findById(req.params.id);
   if (!driver) return res.status(404).json({error:'Driver not found'});

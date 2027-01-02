@@ -58,7 +58,7 @@ const {waitUntil}=require('@vercel/functions');
 const path=require('path');
 const fs=require('fs');
 const M=require('./models');
-const {normalizePermissions,hasPermission,canAccessNotificationSettings}=require('./permissions');
+const {normalizePermissions,hasPermission,hasTabPermission,canAccessNotificationSettings}=require('./permissions');
 const createSchedulerRouter=require('./routes/schedulerRoutes');
 const reverseGeocoding=require('./services/reverseGeocodingService');
 const wheelseyeService=require('./services/wheelseyeService');
@@ -214,7 +214,7 @@ const cronSyncHandler=async(req,res)=>{
 };
 app.get('/api/sync/cron',cronSyncHandler);
 app.use('/uploads',express.static(path.join(__dirname,'uploads')));
-app.use('/api/document-registry',createVehicleRegistryRouter({models:M,auth,permission,requireAdmin,audit}));
+app.use('/api/document-registry',createVehicleRegistryRouter({models:M,auth,permission,requireAdmin,audit,hasTabPermission}));
 app.get('/api/notification-settings/run-daily',async(req,res)=>{
  const configuredSecret=String(process.env.CRON_SECRET||'');
  if(configuredSecret.length<32)return res.status(401).json({error:'Unauthorized'});
@@ -223,7 +223,18 @@ app.get('/api/notification-settings/run-daily',async(req,res)=>{
  if(secret!==configuredSecret)return res.status(401).json({error:'Unauthorized'});
  try{
   const dateKey=notificationService.indiaToday();
-  const daily=await notificationService.runDailyEmail(M);
+  const daily=await notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M));
+  console.info('[notifications] scheduled daily run',{
+   date:dateKey,
+   ist:new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Kolkata',dateStyle:'short',timeStyle:'medium'}).format(new Date()),
+   recipients:daily.recipients||[],
+   recipientCount:daily.recipientCount||0,
+   status:daily.failedEmail?'failed':daily.skipped?'skipped':'success',
+   sent:daily.sentEmail||0,
+   failed:daily.failedEmail||0,
+   documents:daily.documents||0,
+   error:daily.error||''
+  });
   res.json({daily});
  }catch(error){
   console.error('[notifications] Protected daily alert failed',error);
@@ -1843,7 +1854,10 @@ app.get('/api/sync/status',auth,permission('Dashboard','view'),async(_req,res)=>
  res.json(publicGpsSyncStatus(status,now));
 });
 
-app.get('/api/vehicles',auth,permission('Vehicle Registry','view'),async(req,res)=>{
+app.get('/api/vehicles',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Vehicle Registry','Vehicle Registry','view',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const q={};
  if(req.query.search){
   const search=normalizeNumber(req.query.search);
@@ -1871,11 +1885,23 @@ app.get('/api/vehicles',auth,permission('Vehicle Registry','view'),async(req,res
   lastGps:liveByNumber.get(normalizeNumber(vehicle.vehicleNumber))?.gpsTime||null
  })),total,page,pages:Math.ceil(total/limit)});
 });
+app.get('/api/vehicles/suggestions',auth,async(req,res)=>{
+const search=String(req.query.search||'').trim().toUpperCase();
+const vehicles=await M.Vehicle.find({status:'Active'}).select('vehicleNumber').sort({vehicleNumber:1}).lean();
+const normalized=normalizeVehicleNumber(search);
+const matches=vehicles.map(v=>normalizeVehicleNumber(v.vehicleNumber)).filter(Boolean)
+ .filter(v=>!normalized||v.includes(normalized))
+ .slice(0,20);
+res.json({vehicles:matches});
+});
 app.get('/api/vehicles/consistency',auth,requireAdmin,async(_req,res)=>{
  const snapshot=await fleetSnapshotService.getOperationalSnapshot(M);
  res.json(fleetSnapshotService.getVehicleConsistency(snapshot));
 });
-app.post('/api/vehicles',auth,permission('Vehicle Registry','edit'),[body('vehicleNumber').trim().notEmpty(),body('fleetType').isIn(['Own Fleet','Contract Fleet']),body('gpsLink').isIn(GPS_PROVIDERS),body('status').isIn(['Active','Inactive'])],async(req,res)=>{
+app.post('/api/vehicles',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Vehicle Registry','Vehicle Registry','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},[body('vehicleNumber').trim().notEmpty(),body('fleetType').isIn(['Own Fleet','Contract Fleet']),body('gpsLink').isIn(GPS_PROVIDERS),body('status').isIn(['Active','Inactive'])],async(req,res)=>{
  if(!validationResult(req).isEmpty())return res.status(400).json({error:'Invalid vehicle details'});
  const registrationCheck=validateVehicleRegistration(req.body.vehicleNumber);
  if(!registrationCheck.valid)return res.status(400).json({error:VEHICLE_REGISTRATION_ERROR});
@@ -1910,7 +1936,10 @@ app.post('/api/vehicles',auth,permission('Vehicle Registry','edit'),[body('vehic
   throw error;
  }
 });
-app.put('/api/vehicles/:id',auth,permission('Vehicle Registry','edit'),async(req,res)=>{
+app.put('/api/vehicles/:id',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Vehicle Registry','Vehicle Registry','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const allowedFields=['vehicleNumber','fleetType','gpsLink','status','driver','mobile','plant'];
  const d=Object.fromEntries(allowedFields.filter(key=>Object.prototype.hasOwnProperty.call(req.body,key)).map(key=>[key,req.body[key]]));
  if(d.gpsLink!==undefined&&!GPS_PROVIDERS.includes(d.gpsLink))return res.status(400).json({error:'Invalid GPS provider'});
@@ -1953,7 +1982,10 @@ app.put('/api/vehicles/:id',auth,permission('Vehicle Registry','edit'),async(req
   throw error;
  }
 });
-app.delete('/api/vehicles/:id',auth,permission('Vehicle Registry','edit'),async(req,res)=>{const v=await M.Vehicle.findByIdAndDelete(req.params.id);if(!v)return res.status(404).json({error:'Vehicle not found'});await audit('delete_vehicle',req.user.sub,{vehicleNumber:v.vehicleNumber},req);res.json({ok:true});});
+app.delete('/api/vehicles/:id',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Vehicle Registry','Vehicle Registry','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{const v=await M.Vehicle.findByIdAndDelete(req.params.id);if(!v)return res.status(404).json({error:'Vehicle not found'});await audit('delete_vehicle',req.user.sub,{vehicleNumber:v.vehicleNumber},req);res.json({ok:true});});
 app.post('/api/vehicles/:id/sync',auth,syncPermission,async(req,res)=>{
  const vehicle=await M.Vehicle.findById(req.params.id).select('vehicleNumber status');
  if(!vehicle)return res.status(404).json({error:'Vehicle not found'});
@@ -1973,7 +2005,10 @@ app.get('/api/unregistered',auth,permission('Vehicle Registry','view'),async(req
  res.json(unique);
 });
 
-app.get('/api/plants',auth,permission('Plant','view'),async(req,res)=>{
+app.get('/api/plants',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Plant','view',req.user.isAdmin)&&!hasPermission(req.user.perms,'Plant','view',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const [plants,snapshot]=await Promise.all([
   M.Plant.find().sort({name:1}),
   fleetSnapshotService.getOperationalSnapshot(M)
@@ -1995,7 +2030,10 @@ function plantValidationError(req,res){
  res.status(400).json({error:result.array()[0].msg});
  return true;
 }
-app.post('/api/plants',auth,permission('Plant','edit'),validatePlant(),async(req,res)=>{
+app.post('/api/plants',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Plant','edit',req.user.isAdmin)&&!hasPermission(req.user.perms,'Plant','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},validatePlant(),async(req,res)=>{
  if(plantValidationError(req,res))return;
  const plantId=req.body.plantId.trim();
  if(await M.Plant.exists({plantId}))return res.status(409).json({error:'Plant ID already exists'});
@@ -2009,7 +2047,10 @@ app.post('/api/plants',auth,permission('Plant','edit'),validatePlant(),async(req
   throw error;
  }
 });
-app.put('/api/plants/:id',auth,permission('Plant','edit'),validatePlant(),async(req,res)=>{
+app.put('/api/plants/:id',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Plant','edit',req.user.isAdmin)&&!hasPermission(req.user.perms,'Plant','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},validatePlant(),async(req,res)=>{
  if(plantValidationError(req,res))return;
  const plantId=req.body.plantId.trim();
  if(await M.Plant.exists({plantId,_id:{$ne:req.params.id}}))return res.status(409).json({error:'Plant ID already exists'});
@@ -2024,7 +2065,10 @@ app.put('/api/plants/:id',auth,permission('Plant','edit'),validatePlant(),async(
   throw error;
  }
 });
-app.delete('/api/plants/:id',auth,permission('Plant','edit'),async(req,res)=>{
+app.delete('/api/plants/:id',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Plant','edit',req.user.isAdmin)&&!hasPermission(req.user.perms,'Plant','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  if(req.body.confirmation!=='DELETE')return res.status(400).json({error:'Type DELETE to confirm plant deletion'});
  const inUse=await M.VehiclePlantStay.exists({plant:req.params.id});
  const planned=await M.VehiclePlan.exists({plant:req.params.id});
@@ -2032,7 +2076,10 @@ app.delete('/api/plants/:id',auth,permission('Plant','edit'),async(req,res)=>{
  const p=await M.Plant.findByIdAndDelete(req.params.id);if(!p)return res.status(404).json({error:'Plant not found'});await audit('delete_plant',req.user.sub,{plantId:p.plantId,name:p.name},req);res.json({ok:true});
 });
 
-app.get('/api/customers',auth,async(req,res)=>{
+app.get('/api/customers',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Customers','view',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const customers=await M.Customer.find({active:true}).sort({customerName:1}).lean();
  res.json(customers.map(customer=>({
   ...customer,
@@ -2041,7 +2088,10 @@ app.get('/api/customers',auth,async(req,res)=>{
    :(customer.plantCode?[String(customer.plantCode).split(',').map(code=>code.trim()).filter(Boolean)]:[])
  })));
 });
-app.post('/api/customers',auth,async(req,res)=>{
+app.post('/api/customers',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Customers','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const body=req.body||{};
  const plantCodes=[...(Array.isArray(body.plantCodes)?body.plantCodes:(body.plantCodes?String(body.plantCodes).split(','):[... (body.plantCode?[body.plantCode]:[])]))].map(code=>String(code||'').trim().toUpperCase()).filter(Boolean);
  const customerCode=normalizeCustomerCode(body.customerCode);
@@ -2070,7 +2120,10 @@ app.post('/api/customers',auth,async(req,res)=>{
   throw error;
  }
 });
-app.put('/api/customers/:id',auth,async(req,res)=>{
+app.put('/api/customers/:id',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Customers','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const body=req.body||{};
  const plantCodes=[...(Array.isArray(body.plantCodes)?body.plantCodes:(body.plantCodes?String(body.plantCodes).split(','):(body.plantCode?[body.plantCode]:[])))].map(code=>String(code||'').trim().toUpperCase()).filter(Boolean);
  const customerCode=normalizeCustomerCode(body.customerCode);
@@ -2093,7 +2146,10 @@ app.put('/api/customers/:id',auth,async(req,res)=>{
  await audit('edit_customer',req.user.sub,{customerCode:customer.customerCode,customerName:customer.customerName},req);
  res.json(customer);
 });
-app.delete('/api/customers/:id',auth,async(req,res)=>{
+app.delete('/api/customers/:id',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Customers','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  if(!req.user.isAdmin)return res.status(403).json({error:'Only admin can delete customers'});
  if(req.body?.confirmation!=='DELETE')return res.status(400).json({error:'Type DELETE to confirm customer deletion'});
  const customer=await M.Customer.findByIdAndUpdate(req.params.id,{$set:{active:false,updatedBy:req.user.sub}}, {returnDocument:'after'});
@@ -2101,7 +2157,10 @@ app.delete('/api/customers/:id',auth,async(req,res)=>{
  await audit('delete_customer',req.user.sub,{customerCode:customer.customerCode,customerName:customer.customerName},req);
  res.json({ok:true});
 });
-app.post('/api/customers/bulk',auth,async(req,res)=>{
+app.post('/api/customers/bulk',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Registry Hub','Customers','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const rows=Array.isArray(req.body?.rows)?req.body.rows:[];
  let inserted=0;
  const errors=[];
@@ -2143,13 +2202,20 @@ app.post('/api/customers/bulk',auth,async(req,res)=>{
 });
 
 app.get('/api/trips',auth,async(req,res)=>{
+ if(!req.user.isAdmin&&!hasPermission(req.user.perms,'Trip Board','view',req.user.isAdmin))return res.status(403).json({error:'No access'});
  res.json(await M.Trip.find().sort({createdAt:-1}).lean());
 });
 app.post('/api/trips',auth,async(req,res)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Trip Board','Assign Trip','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
  const tripErrors=validateTripPayload(req.body||{});
  if(Object.keys(tripErrors).length){
   return res.status(400).json({error:Object.values(tripErrors)[0],fields:tripErrors});
  }
+ const normalizedVehicle=normalizeVehicleNumber(req.body.vehicleNumber);
+ const registeredVehicle=await M.Vehicle.findOne({
+  $or:[{vehicleNumber:normalizedVehicle},{normalizedVehicleNumber:normalizedVehicle}]
+ }).select('_id vehicleNumber').lean();
+ if(!registeredVehicle)return res.status(400).json({error:'No registered vehicle found. Please check Vehicle Registry.',fields:{vehicleNumber:'No registered vehicle found. Please check Vehicle Registry.'}});
  let tripId=String(req.body?.tripId||'').trim().toUpperCase();
  if(!tripId){
   let unique=false;
@@ -2165,9 +2231,17 @@ app.post('/api/trips',auth,async(req,res)=>{
  res.status(201).json(trip);
 });
 app.put('/api/trips/:id',auth,async(req,res)=>{
+ if(!req.user.isAdmin&&!hasPermission(req.user.perms,'Trip Board','edit',req.user.isAdmin))return res.status(403).json({error:'No access'});
  const tripErrors=Object.prototype.hasOwnProperty.call(req.body||{},'vehicleNumber')?validateTripPayload(req.body||{}):{};
   if(Object.keys(tripErrors).length){
   return res.status(400).json({error:Object.values(tripErrors)[0],fields:tripErrors});
+ }
+ if(Object.prototype.hasOwnProperty.call(req.body||{},'vehicleNumber')){
+  const normalizedVehicle=normalizeVehicleNumber(req.body.vehicleNumber);
+  const registeredVehicle=await M.Vehicle.findOne({
+   $or:[{vehicleNumber:normalizedVehicle},{normalizedVehicleNumber:normalizedVehicle}]
+  }).select('_id').lean();
+  if(!registeredVehicle)return res.status(400).json({error:'No registered vehicle found. Please check Vehicle Registry.',fields:{vehicleNumber:'No registered vehicle found. Please check Vehicle Registry.'}});
  }
  const tripUpdates={...req.body,updatedBy:req.user.sub};
  if(Object.prototype.hasOwnProperty.call(req.body||{},'vehicleNumber'))tripUpdates.vehicleNumber=normalizeVehicleNumber(req.body.vehicleNumber);
@@ -2175,6 +2249,63 @@ app.put('/api/trips/:id',auth,async(req,res)=>{
  if(!trip)return res.status(404).json({error:'Trip not found'});
  await audit('edit_trip',req.user.sub,{tripId:trip.tripId,status:trip.status},req);
  res.json(trip);
+});
+app.get('/api/trip-report',auth,async(req,res)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Report','Trip Report','view',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ const parseDate=value=>{
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(String(value||'')))return null;
+  const date=new Date(`${value}T00:00:00+05:30`);
+  return Number.isFinite(date.getTime())?date:null;
+ };
+ const from=parseDate(req.query.from),to=parseDate(req.query.to);
+ if(from&&to&&from>to)return res.status(400).json({error:'To Date must not be earlier than From Date'});
+ const query={};
+ if(from||to){
+  query.tripDateTime={};
+  if(from)query.tripDateTime.$gte=from;
+  if(to)query.tripDateTime.$lt=new Date(to.getTime()+24*60*60*1000);
+ }
+ const splitValues=value=>String(value||'').split(',').map(v=>v.trim()).filter(Boolean);
+ const vehicles=splitValues(req.query.vehicles),parties=splitValues(req.query.shipToParty);
+ if(vehicles.length)query.vehicleNumber={$in:vehicles.map(normalizeVehicleNumber)};
+ if(parties.length)query.shipToParty={$in:parties};
+ const trips=await M.Trip.find(query).sort({tripDateTime:-1}).lean();
+ const search=String(req.query.search||'').trim().toLowerCase();
+ const formatDuration=(end,start)=>{
+  if(!end||!start)return '';
+  const millis=new Date(end).getTime()-new Date(start).getTime();
+  if(!Number.isFinite(millis)||millis<0)return '';
+  const mins=Math.floor(millis/60000);
+  return `${Math.floor(mins/1440)}D ${String(Math.floor((mins%1440)/60)).padStart(2,'0')}H ${String(mins%60).padStart(2,'0')}M`;
+ };
+ const rows=trips.map(trip=>{
+  const doNumbers=(trip.deliveryOrders||[]).map(d=>d.number).filter(Boolean).join(', ');
+  const doDateTimes=(trip.deliveryOrders||[]).map(d=>d.dateTime?new Date(d.dateTime).toISOString():'').filter(Boolean).join(', ');
+  const endOdometer=Number(trip.tripEndOdometer),assignOdometer=Number(trip.assignOdometer);
+  const distance=Number.isFinite(endOdometer)&&Number.isFinite(assignOdometer)&&endOdometer>=assignOdometer?endOdometer-assignOdometer:'';
+  const delivered=trip.deliveredQuantity,invoice=trip.loadQuantity,returned=Number(trip.returnQuantity??trip.podReturnQuantity??0);
+  const quantityDifference=Number.isFinite(Number(invoice))&&Number.isFinite(Number(delivered))&&Number.isFinite(returned)
+   ?Number(invoice)-Number(delivered)+returned:'';
+  const row={
+   tripIdDateTime:trip.tripDateTime?new Date(trip.tripDateTime).toISOString():`${trip.tripId||''}`,
+   tripId:trip.tripId||'',tripDateTime:trip.tripDateTime||null,
+   plantName:(trip.loadPlants||[]).join(', ')||'',billToParty:trip.billToParty||'',shipToParty:trip.shipToParty||'',city:trip.city||'',
+   doNumber:doNumbers,doDateTime:doDateTimes,vehicleNumber:trip.vehicleNumber||'',driverName:trip.driverName||'',driverMobile:trip.mobile||'',
+   invoiceNo:trip.invoiceNumber||'',cnNo:trip.cnNumber||'',cnDate:trip.cnDate||null,ewaybillNo:trip.ewaybillNumber||'',
+   qtyCv:trip.loadQuantity??'',weightMt:trip.loadWeight??'',assignOdometer:trip.assignOdometer??'',tripEndOdometer:trip.tripEndOdometer??'',
+   distance,loadCompleteDateTime:trip.loadCompleteDateTime||null,outDateTime:trip.outDateTime||null,
+   customerReportDateTime:trip.customerReportDateTime||null,deliveredDateTime:trip.deliveredDateTime||null,
+   returnPlantName:trip.returnPlantName||trip.returnPlant||'',returnPlantDateTime:trip.plantReportDateTime||null,podTime:trip.podTime||trip.plantReportDateTime||null,
+   tatTime:formatDuration(trip.deliveredDateTime,(trip.deliveryOrders||[])[0]?.dateTime),
+   tripTime:formatDuration(trip.deliveredDateTime,trip.tripDateTime),
+   actualDeliveredQty:trip.deliveredQuantity??'',returnQty:Number.isFinite(Number(trip.returnQuantity))?trip.returnQuantity:'',
+   quantityDifference
+  };
+  if(!search)return row;
+  const haystack=Object.values(row).join(' ').toLowerCase();
+  return haystack.includes(search)?row:null;
+ }).filter(Boolean);
+ res.json({rows});
 });
 app.delete('/api/trips/:id',auth,async(req,res)=>{
  if(!req.user.isAdmin)return res.status(403).json({error:'Only admin can delete trips'});
@@ -2375,7 +2506,10 @@ async function fetchFleetxHistory(vehicle,vehicleNumber,vehicleId,from,to){
  return records;
 }
 
-app.get('/api/live-history',auth,permission('GPS Track','view'),async(req,res)=>{
+app.get('/api/live-history',auth,(req,res,next)=>{
+ if(!req.user.isAdmin&&!hasTabPermission(req.user.perms,'Report','Live History','view',req.user.isAdmin)&&!hasPermission(req.user.perms,'GPS Track','view',req.user.isAdmin))return res.status(403).json({error:'No access'});
+ next();
+},async(req,res)=>{
  const parseIstDate=value=>{
   if(!/^\d{4}-\d{2}-\d{2}$/.test(String(value||'')))return null;
   const date=new Date(`${value}T00:00:00+05:30`);
@@ -2654,7 +2788,10 @@ app.post('/api/ai/chat',auth,permission('Sikka AI','view'),aiChatLimiter,
     dashboard:hasPermission(req.user.perms,'Dashboard','view',req.user.isAdmin),
     plant:hasPermission(req.user.perms,'Plant','view',req.user.isAdmin),
     vehicleRegistry:hasPermission(req.user.perms,'Vehicle Registry','view',req.user.isAdmin),
-    gpsTrack:hasPermission(req.user.perms,'GPS Track','view',req.user.isAdmin)
+     gpsTrack:hasPermission(req.user.perms,'GPS Track','view',req.user.isAdmin),
+     tripBoard:hasPermission(req.user.perms,'Trip Board','view',req.user.isAdmin),
+     report:hasPermission(req.user.perms,'Report','view',req.user.isAdmin),
+     registryHub:hasPermission(req.user.perms,'Registry Hub','view',req.user.isAdmin)
    };
    const language=sikkaAiService.detectLanguage(question,previousChat?.language);
    responseLanguage=language;
@@ -2843,8 +2980,12 @@ function startDailyJobs(){
  },{timezone:'Asia/Kolkata'});
  try{
   const dateKey=notificationService.indiaToday();
-  notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M))
-   .catch(error=>console.error('[notifications] startup catch-up failed',error));
+  const istHour=Number(new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',hour:'2-digit',hourCycle:'h23'}).format(new Date()).split(':')[0]);
+  if(istHour>=11){
+   notificationService.runSchedulerEvent(M,`daily:${dateKey}`,'Auto - Daily',dateKey,()=>notificationService.runDailyEmail(M))
+    .then(daily=>console.info('[notifications] startup catch-up run',{date:dateKey,status:daily.skipped?'skipped':'success',sent:daily.sentEmail||0,failed:daily.failedEmail||0,recipients:daily.recipients||[]}))
+    .catch(error=>console.error('[notifications] startup catch-up failed',error));
+  }
  }catch(error){
   console.error('[notifications] startup catch-up could not be queued',error);
  }

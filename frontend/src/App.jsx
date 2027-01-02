@@ -1,8 +1,8 @@
-import React,{createContext,useCallback,useContext,useEffect,useRef,useState,Suspense} from 'react';
+import React,{createContext,useCallback,useContext,useEffect,useMemo,useRef,useState,Suspense} from 'react';
 import {BrowserRouter,Routes,Route,Navigate,useNavigate,useLocation,useParams} from 'react-router-dom';
 import {motion,AnimatePresence,useReducedMotion} from 'framer-motion';
 import {createPortal} from 'react-dom';
-import {LayoutDashboard,Truck,Factory,MapPin,Users,Video,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,MapPinned,ChevronRight,AlertTriangle,Copy,LocateFixed,Maximize2,Minimize2,Download,BarChart3} from 'lucide-react';
+import {LayoutDashboard,Truck,Factory,MapPin,Users,Video,LogOut,Menu,X,Bot,RefreshCw,Moon,Sun,Plus,Edit3,Trash2,Search,Eye,EyeOff,Share2,MapPinned,ChevronRight,ChevronDown,AlertTriangle,Copy,LocateFixed,Maximize2,Minimize2,Download,BarChart3} from 'lucide-react';
 import axios from 'axios';
 import * as XLSX from 'xlsx';
 import L from 'leaflet';
@@ -207,23 +207,49 @@ const isAdminUser=user=>Boolean(user?.isAdmin||String(user?.role||'').toLowerCas
 const PERMISSION_PAGES=[
  {key:'dashboard',label:'Dashboard'},
  {key:'vehicleRegistry',label:'Vehicle Registry'},
- {key:'plant',label:'Plant'},
+ {key:'registryHub',label:'Registry Hub'},
+ {key:'tripBoard',label:'Trip Board'},
+ {key:'report',label:'Report'},
  {key:'gpsTrack',label:'GPS Track'},
  {key:'users',label:'Users'},
  {key:'cctv',label:'CCTV'},
  {key:'sikkaAi',label:'Sikka AI'}
 ];
+const PAGE_TABS={
+ vehicleRegistry:['Vehicle Registry','Driver Registry','Vehicle Doc'],
+ registryHub:['Plant','Customers'],
+ tripBoard:['Trip Board'],
+ report:['Live History','Trip Report'],
+ users:['Users','Notification Settings']
+};
 const createDefaultPermissions=()=>({
  dashboard:{view:true,edit:false},
- vehicleRegistry:{view:false,edit:false},
+ vehicleRegistry:{view:false,edit:false,tabs:Object.fromEntries(PAGE_TABS.vehicleRegistry.map(tab=>[tab,{view:false,edit:false}]))},
  plant:{view:false,edit:false},
+ registryHub:{view:false,edit:false,tabs:Object.fromEntries(PAGE_TABS.registryHub.map(tab=>[tab,{view:false,edit:false}]))},
+ tripBoard:{view:false,edit:false,tabs:Object.fromEntries(PAGE_TABS.tripBoard.map(tab=>[tab,{view:false,edit:false}]))},
+ report:{view:false,edit:false,tabs:Object.fromEntries(PAGE_TABS.report.map(tab=>[tab,{view:false,edit:false}]))},
  gpsTrack:{view:false,edit:false},
  users:{view:false,edit:false},
  cctv:{view:false,edit:false},
  sikkaAi:{view:false,edit:false}
 });
-const canView=(user,key)=>Boolean(isAdminUser(user)||key==='dashboard'||user?.permissions?.[key]?.view===true);
+const canView=(user,key)=>Boolean(isAdminUser(user)||key==='dashboard'||user?.permissions?.[key]?.view===true||
+ (key==='vehicleRegistry'&&Object.values(user?.permissions?.vehicleRegistry?.tabs||{}).some(access=>access?.view))||
+ (key==='registryHub'&&canView(user,'plant'))||
+ (key==='tripBoard'&&Boolean(user?.permissions?.tripBoard?.tabs?.['Trip Board']?.view))||
+ (key==='report'&&Object.values(user?.permissions?.report?.tabs||{}).some(access=>access?.view)));
 const canEdit=(user,key)=>key!=='sikkaAi'&&Boolean(isAdminUser(user)||user?.permissions?.[key]?.edit===true);
+const canTabView=(user,key,tab)=>{
+ if(isAdminUser(user))return true;
+ if(user?.permissions?.[key]?.tabs?.[tab]?.view===true)return true;
+ if(key==='vehicleRegistry')return false;
+ return false;
+};
+const canTabEdit=(user,key,tab)=>{
+ if(isAdminUser(user))return true;
+ return user?.permissions?.[key]?.tabs?.[tab]?.edit===true;
+};
 const summarizePermissions=permissions=>PERMISSION_PAGES.map(({key,label})=>{
  const access=permissions?.[key]||{};
  const level=key==='sikkaAi'?(access.view?'View':'None'):access.edit?'Edit':access.view?'View':'None';
@@ -451,18 +477,14 @@ const {user}=useAuth();if(!user)return <Navigate to="/login" replace/>;return ca
 function NoAccess(){return <div className="empty-state"><X size={44}/><h2>No access</h2><p>You do not have permission to view this page.</p></div>}
 
 function RegistryHub({PlantsComponent,user}){
- const [tab,setTab]=useState('plant');
- if(tab==='plant'&&!canView(user,'plant'))return <>
-  <div className="fleet-tabs registry-hub-tabs">
-   <AnimatedButton variant="ghost" onClick={()=>setTab('plant')}>Plant</AnimatedButton>
-   <AnimatedButton variant="blue" onClick={()=>setTab('customers')}>Customers</AnimatedButton>
-  </div>
-  <NoAccess/>
- </>;
+ const plantAllowed=canTabView(user,'registryHub','Plant');
+ const customerAllowed=canTabView(user,'registryHub','Customers');
+ const [tab,setTab]=useState(plantAllowed?'plant':'customers');
+ if(!plantAllowed&&!customerAllowed)return <NoAccess/>;
  return <>
   <div className="fleet-tabs registry-hub-tabs">
-   <AnimatedButton variant={tab==='plant'?'blue':'ghost'} onClick={()=>setTab('plant')}>Plant</AnimatedButton>
-   <AnimatedButton variant={tab==='customers'?'blue':'ghost'} onClick={()=>setTab('customers')}>Customers</AnimatedButton>
+   {plantAllowed&&<AnimatedButton variant={tab==='plant'?'blue':'ghost'} onClick={()=>setTab('plant')}>Plant</AnimatedButton>}
+   {customerAllowed&&<AnimatedButton variant={tab==='customers'?'blue':'ghost'} onClick={()=>setTab('customers')}>Customers</AnimatedButton>}
   </div>
   {tab==='plant'?<PlantsComponent/>:<DataPage isAdmin={isAdminUser(user)} />}
  </>
@@ -539,7 +561,16 @@ function MovableSikkaAi({openAssistant,visible}){
 function Layout(){
  const {user,logout}=useAuth();const [drawer,setDrawer]=useState(false);const [ai,setAi]=useState(false);const [dark,setDark]=useState(false);const nav=useNavigate();const location=useLocation();
  useEffect(()=>{document.documentElement.dataset.theme=dark?'dark':'light'},[dark]);
- const links=[['Dashboard','/dashboard',LayoutDashboard,'dashboard'],['Vehicle Registry','/vehicles',Truck,'vehicleRegistry'],['Registry Hub','/plants',Factory,'plant'],['Trip Board','/trip-board',Truck,null],['GPS Track','/gps',MapPin,'gpsTrack'],['Report','/reports/live-history',BarChart3,'gpsTrack'],['CCTV','/cctv',Video,'cctv'],['Users','/users',Users,'users']];
+ const links=[
+ ['Dashboard','/dashboard',LayoutDashboard,'dashboard'],
+ ['Vehicle Registry','/vehicles',Truck,'vehicleRegistry'],
+ ['Registry Hub','/plants',Factory,'registryHub'],
+ ['Trip Board','/trip-board',Truck,'tripBoard'],
+ ['GPS Track','/gps',MapPin,'gpsTrack'],
+ ['Report','/reports/live-history',BarChart3,'report'],
+ ['CCTV','/cctv',Video,'cctv'],
+ ['Users','/users',Users,'users']
+ ];
  return <div className={`app-shell ${location.pathname==='/dashboard'?'dashboard-shell':''}`}>
   <AnimatePresence>{drawer&&<motion.div className="drawer-backdrop" onClick={()=>setDrawer(false)} initial={{opacity:0}} animate={{opacity:1}} exit={{opacity:0}}/>}</AnimatePresence>
   <aside className={`sidebar ${drawer?'open':''}`}><div className="brand"><img src="/logo.png"/><strong>SIKKA FLEET</strong><AnimatedButton variant="ghost" className="drawer-close" onClick={()=>setDrawer(false)}><X/></AnimatedButton></div>
@@ -550,9 +581,10 @@ function Layout(){
     <Route path="/dashboard" element={<RoutedPage><Guard permission="dashboard"><Dashboard/></Guard></RoutedPage>}/>
     <Route path="/vehicles" element={<RoutedPage><Guard permission="vehicleRegistry"><Vehicles/></Guard></RoutedPage>}/>
     <Route path="/plants" element={<RoutedPage><RegistryHub PlantsComponent={Plants} user={user}/></RoutedPage>}/>
-    <Route path="/trip-board" element={<RoutedPage><FleetOperationsPage initialPage="trip-board" isAdmin={isAdminUser(user)}/></RoutedPage>}/>
+    <Route path="/trip-board" element={<RoutedPage>{canView(user,'tripBoard')||isAdminUser(user)?<FleetOperationsPage initialPage="trip-board" isAdmin={isAdminUser(user)} user={user}/>:<NoAccess/>}</RoutedPage>}/>
     <Route path="/gps" element={<RoutedPage><Guard permission="gpsTrack"><Gps/></Guard></RoutedPage>}/>
-    <Route path="/reports/live-history" element={<RoutedPage><Guard permission="gpsTrack"><LiveHistory/></Guard></RoutedPage>}/>
+    <Route path="/reports/live-history" element={<RoutedPage>{canTabView(user,'report','Live History')?<LiveHistory/>:<NoAccess/>}</RoutedPage>}/>
+    <Route path="/reports/trip-report" element={<RoutedPage>{canTabView(user,'report','Trip Report')?<TripReport/>:<NoAccess/>}</RoutedPage>}/>
     <Route path="/cctv" element={<RoutedPage><Guard permission="cctv"><CctvPage/></Guard></RoutedPage>}/>
     <Route path="/users" element={<RoutedPage>{isAdminUser(user)||canView(user,'users')||Boolean(user?.notificationSettingsAccess)?<UsersPage/>:<NoAccess/>}</RoutedPage>}/>
     <Route path="*" element={<Navigate to="/dashboard" replace/>}/>
@@ -946,9 +978,12 @@ function Skeleton(){return <div className="skeleton-grid">{[1,2,3,4].map(i=><mot
 function Vehicles(){
  const {user}=useAuth();
  const location=useLocation();
- const canManage=canEdit(user,'vehicleRegistry');
- const [activeTab,setActiveTab]=useState('registry');
- const [registryTab,setRegistryTab]=useState('active');
+ const registryAllowed=canTabView(user,'vehicleRegistry','Vehicle Registry');
+ const driverAllowed=canTabView(user,'vehicleRegistry','Driver Registry');
+ const documentAllowed=canTabView(user,'vehicleRegistry','Vehicle Doc');
+ const canManage=canTabEdit(user,'vehicleRegistry','Vehicle Registry');
+ const [activeTab,setActiveTab]=useState(registryAllowed?'registry':driverAllowed?'drivers':'documents');
+ const [registryTab,setRegistryTab]=useState(documentAllowed?'documents':'active');
  const [selectedVehicle,setSelectedVehicle]=useState(null);
  const notificationVehicle=new URLSearchParams(location.search).get('vehicle')||'';
  const notificationRequest=new URLSearchParams(location.search).get('notification')||'';
@@ -968,18 +1003,17 @@ function Vehicles(){
  const confirmRemove=async()=>{if(!deleteTarget||deleting)return;setDeleting(true);try{await axios.delete('/vehicles/'+deleteTarget._id);showToast('Vehicle deleted');setDeleteTarget(null);await load()}catch(e){showToast(e.response?.data?.error||'Delete failed','error')}finally{setDeleting(false)}};
  if(pageLoading)return <Skeleton/>;
  if(pageError)return <ErrorPage title="Cannot reach server" details={pageError.message} onRetry={load}/>;
- return <><div className="tabs"><AnimatedButton variant={activeTab==='registry'?'blue':'ghost'} onClick={()=>setActiveTab('registry')}>Vehicle Registry</AnimatedButton><AnimatedButton variant={activeTab==='drivers'?'blue':'ghost'} onClick={()=>setActiveTab('drivers')}>Driver Register</AnimatedButton></div>
+ return <><div className="tabs">{registryAllowed&&<AnimatedButton variant={activeTab==='registry'?'blue':'ghost'} onClick={()=>setActiveTab('registry')}>Vehicle Registry</AnimatedButton>}<>{driverAllowed&&<AnimatedButton variant={activeTab==='drivers'?'blue':'ghost'} onClick={()=>setActiveTab('drivers')}>Driver Register</AnimatedButton>}{documentAllowed&&<AnimatedButton variant={activeTab==='documents'?'blue':'ghost'} onClick={()=>setActiveTab('documents')}>Vehicle Doc</AnimatedButton>}</></div>
  {activeTab==='registry'&&<>
- <div className="tabs"><AnimatedButton variant={registryTab==='active'?'blue':'ghost'} onClick={()=>setRegistryTab('active')}>Active</AnimatedButton><AnimatedButton variant={registryTab==='documents'?'blue':'ghost'} onClick={()=>setRegistryTab('documents')}>Vehicle Doc</AnimatedButton></div>
- {registryTab==='active'&&<><div className="page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Registry</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add New Vehicle</AnimatedButton>}</div>
+ <><div className="page-head"><div><p className="eyebrow">Fleet master</p><h1>Vehicle Registry</h1></div>{canManage&&<AnimatedButton variant="green" onClick={()=>open()}><Plus/> Add New Vehicle</AnimatedButton>}</div>
  {canManage&&!!unreg.length&&<div className="unregistered"><b>Unregistered GPS vehicle(s)</b>{unreg.slice(0,5).map(v=><button key={`${v.provider}-${v.vehicleNumber}`} onClick={()=>{setEdit(null);setForm({vehicleNumber:v.vehicleNumber,fleetType:'Own Fleet',gpsLink:v.provider,status:'Active'});setModal(true)}}>{v.vehicleNumber} ({v.provider}) <Plus size={14}/></button>)}</div>}
  <div className="filters"><div className="search-box"><Search/><input placeholder="Search vehicle" value={search} onChange={e=>setSearch(e.target.value.toUpperCase())}/></div><select value={fleet} onChange={e=>setFleet(e.target.value)}><option value="">Fleet Type</option><option>Own Fleet</option><option>Contract Fleet</option></select><select value={provider} onChange={e=>setProvider(e.target.value)}><option value="">GPS Provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select><select value={status} onChange={e=>setStatus(e.target.value)}><option value="">Status</option><option>Active</option><option>Inactive</option></select></div>
- <Table headers={['Vehicle Number','Fleet Type','GPS Link','Driver','Mobile','Plant','Status','Last GPS time',...(canManage?['']:[])]} rows={data.items.map(v=>[<button key="vehicle-number" type="button" className="icon-link" aria-label={`View documents for ${v.vehicleNumber}`} title={`View documents for ${v.vehicleNumber}`} onClick={()=>{setSelectedVehicle(v);setRegistryTab('documents')}}>{v.vehicleNumber}<Eye size={14}/></button>,v.fleetType,v.gpsProviderDisplay||'No GPS provider',v.driver||'-',v.mobile||'-',v.plant||'-',<span className={`badge ${v.status.toLowerCase()}`}>{v.status}</span>,fmt(v.lastGps),...(canManage?[<div className="row-actions"><AnimatedButton variant="orange" onClick={()=>syncVehicle(v)} disabled={v.gpsProviderDisplay==='No GPS provider'}>Sync GPS</AnimatedButton><AnimatedButton variant="blue" onClick={()=>open(v)}><Edit3 size={16}/></AnimatedButton><AnimatedButton variant="red" onClick={()=>remove(v)}><Trash2 size={16}/></AnimatedButton></div>]:[])])}/>
+ <Table headers={['Vehicle Number','Fleet Type','GPS Link','Driver','Mobile','Plant','Status','Last GPS time',...(canManage?['']:[])]} rows={data.items.map(v=>[<button key="vehicle-number" type="button" className="icon-link" aria-label={`View documents for ${v.vehicleNumber}`} title={`View documents for ${v.vehicleNumber}`} onClick={()=>{if(documentAllowed){setSelectedVehicle(v);setActiveTab('documents')}}}>{v.vehicleNumber}{documentAllowed&&<Eye size={14}/>}</button>,v.fleetType,v.gpsProviderDisplay||'No GPS provider',v.driver||'-',v.mobile||'-',v.plant||'-',<span className={`badge ${v.status.toLowerCase()}`}>{v.status}</span>,fmt(v.lastGps),...(canManage?[<div className="row-actions"><AnimatedButton variant="orange" onClick={()=>syncVehicle(v)} disabled={v.gpsProviderDisplay==='No GPS provider'}>Sync GPS</AnimatedButton><AnimatedButton variant="blue" onClick={()=>open(v)}><Edit3 size={16}/></AnimatedButton><AnimatedButton variant="red" onClick={()=>remove(v)}><Trash2 size={16}/></AnimatedButton></div>]:[])])}/>
  <div className="pagination"><AnimatedButton variant="ghost" disabled={data.page<=1} onClick={()=>setData({...data,page:data.page-1})}>Previous</AnimatedButton><span>Page {data.page} of {data.pages||1}</span><AnimatedButton variant="ghost" disabled={data.page>=data.pages} onClick={()=>setData({...data,page:data.page+1})}>Next</AnimatedButton></div>
  <Modal open={modal} onClose={()=>setModal(false)} title={edit?'Edit Vehicle':'Add New Vehicle'} disableClose={saving}><div className="form-grid"><label>Vehicle Number<input value={form.vehicleNumber} onChange={e=>setForm({...form,vehicleNumber:normalizeVehicleRegistrationInput(e.target.value)})}/></label><label>Fleet Type<select value={form.fleetType} onChange={e=>setForm({...form,fleetType:e.target.value})}><option>Own Fleet</option><option>Contract Fleet</option></select></label><label>GPS Provider<select value={form.gpsLink} onChange={e=>setForm({...form,gpsLink:e.target.value})}><option value="" disabled>No GPS provider</option><option value="Wheelseye">WheelsEye</option><option value="FleetX">FleetX</option></select></label><label>Status<select value={form.status} onChange={e=>setForm({...form,status:e.target.value})}><option>Active</option><option>Inactive</option></select></label></div><div className="modal-actions"><AnimatedButton variant="red" onClick={()=>setModal(false)} disabled={saving}>Cancel</AnimatedButton><AnimatedButton variant="green" loading={saving} onClick={save}>Save</AnimatedButton></div></Modal>
- <Modal open={Boolean(deleteTarget)} onClose={()=>{if(!deleting)setDeleteTarget(null)}} title="Delete Vehicle" disableClose={deleting}><p>Delete vehicle <b>{deleteTarget?.vehicleNumber}</b>? This action cannot be undone.</p><div className="modal-actions"><AnimatedButton variant="red" loading={deleting} onClick={confirmRemove}>Delete Vehicle</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>setDeleteTarget(null)} disabled={deleting}>Cancel</AnimatedButton></div></Modal></>}
- {registryTab==='documents'&&<VehicleDocTab key={notificationRequest} selectedVehicle={selectedVehicle} user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table} searchVehicle={notificationVehicle}/>}
+ <Modal open={Boolean(deleteTarget)} onClose={()=>{if(!deleting)setDeleteTarget(null)}} title="Delete Vehicle" disableClose={deleting}><p>Delete vehicle <b>{deleteTarget?.vehicleNumber}</b>? This action cannot be undone.</p><div className="modal-actions"><AnimatedButton variant="red" loading={deleting} onClick={confirmRemove}>Delete Vehicle</AnimatedButton><AnimatedButton variant="ghost" onClick={()=>setDeleteTarget(null)} disabled={deleting}>Cancel</AnimatedButton></div></Modal></>
  </>}
+ {activeTab==='documents'&&documentAllowed&&<VehicleDocTab key={notificationRequest} selectedVehicle={selectedVehicle} user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table} searchVehicle={notificationVehicle}/>}
  {activeTab==='drivers'&&<DriverRegisterTab user={user} Modal={Modal} AnimatedButton={AnimatedButton} Table={Table}/>}
  </>
 }
@@ -1251,7 +1285,109 @@ function OpenStreetMap({vehicles=[],selectedVehicleNumber,searchQuery='',onSelec
  </div>;
 }
 
+function MultiSelectDropdown({label,items,selected,setSelected,open,setOpen,resetKey}){
+ const [query,setQuery]=useState('');
+ const rootRef=useRef(null);
+ const searchRef=useRef(null);
+ const filtered=useMemo(()=>{
+  const normalized=String(query||'').trim().toLowerCase();
+  return normalized?items.filter(item=>String(item).toLowerCase().includes(normalized)):items;
+ },[items,query]);
+ useEffect(()=>setQuery(''),[resetKey]);
+ useEffect(()=>{
+  if(!open)return;
+  const handlePointer=e=>{
+   if(rootRef.current&&!rootRef.current.contains(e.target))setOpen(false);
+  };
+  const handleKey=e=>{
+   if(e.key==='Escape')setOpen(false);
+  };
+  document.addEventListener('mousedown',handlePointer);
+  document.addEventListener('keydown',handleKey);
+  window.requestAnimationFrame(()=>searchRef.current?.focus());
+  return ()=>{
+   document.removeEventListener('mousedown',handlePointer);
+   document.removeEventListener('keydown',handleKey);
+  };
+ },[open,setOpen]);
+ const allSelected=items.length>0&&items.every(item=>selected.includes(item));
+ const summary=selected.length===0?'All':selected.length===1?selected[0]:`${selected.length} Selected`;
+ const toggleItem=item=>{
+  setSelected(current=>current.includes(item)?current.filter(value=>value!==item):[...current,item]);
+ };
+ return <div className="trip-filter-field" ref={rootRef}>
+  <span className="trip-filter-label">{label}</span>
+  <button type="button" className={`trip-filter-trigger${open?' open':''}`} aria-haspopup="listbox" aria-expanded={open} onClick={()=>setOpen(!open)}>
+   <span className="trip-filter-value" title={summary}>{summary}</span>
+   <ChevronDown size={16} aria-hidden="true"/>
+  </button>
+  {open&&<div className="trip-filter-popup" role="dialog" aria-label={`${label} options`}>
+   <div className="trip-filter-search">
+    <Search size={15} aria-hidden="true"/>
+    <input ref={searchRef} value={query} onChange={e=>setQuery(e.target.value)} placeholder={`Search ${label.toLowerCase()}...`}/>
+   </div>
+   <label className="trip-filter-select-all">
+    <input type="checkbox" checked={allSelected} onChange={e=>setSelected(e.target.checked?items.slice():[])}/>
+    <span>{allSelected?'Deselect All':'Select All'}</span>
+   </label>
+   <div className="trip-filter-list" role="listbox" aria-multiselectable="true">
+    {filtered.length?filtered.map(item=>{
+     const checked=selected.includes(item);
+     return <label className={`trip-filter-option${checked?' selected':''}`} key={item}>
+      <input type="checkbox" checked={checked} onChange={()=>toggleItem(item)} role="option" aria-selected={checked}/>
+      <span>{item}</span>
+     </label>;
+    }):<div className="trip-filter-empty">No matches found</div>}
+   </div>
+  </div>}
+ </div>
+}
+
+function TripReport(){
+ const todayParts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
+ const todayValues=Object.fromEntries(todayParts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
+ const today=`${todayValues.year}-${todayValues.month}-${todayValues.day}`;
+ const [from,setFrom]=useState(today);const [to,setTo]=useState(today);
+ const [vehicles,setVehicles]=useState([]);const [parties,setParties]=useState([]);
+ const [selectedVehicles,setSelectedVehicles]=useState([]);const [selectedParties,setSelectedParties]=useState([]);
+ const [search,setSearch]=useState('');const [rows,setRows]=useState([]);const [loading,setLoading]=useState(false);const [loaded,setLoaded]=useState(false);
+ const [page,setPage]=useState(1);const [pageSize,setPageSize]=useState(25);
+ const [openDropdown,setOpenDropdown]=useState(null);const [resetKey,setResetKey]=useState(0);
+ useEffect(()=>{
+  Promise.all([axios.get('/vehicles/suggestions'),axios.get('/customers')]).then(([vehicleRes,customerRes])=>{
+   setVehicles(Array.isArray(vehicleRes.data?.vehicles)?vehicleRes.data.vehicles:[]);
+   setParties([...new Set((Array.isArray(customerRes.data)?customerRes.data:[]).map(customer=>customer.customerName).filter(Boolean))].sort());
+  }).catch(()=>{setVehicles([]);setParties([])});
+ },[]);
+ const load=async event=>{event?.preventDefault();if(!from||!to||from>to){showToast('To Date must not be earlier than From Date','error');return;}setLoading(true);try{
+  const response=await axios.get('/trip-report',{params:{from,to,vehicles:selectedVehicles.join(','),shipToParty:selectedParties.join(','),search}});
+  setRows(Array.isArray(response.data?.rows)?response.data.rows:[]);setPage(1);setLoaded(true);
+ }catch(error){showToast(error.response?.data?.error||'Trip Report could not be loaded','error')}finally{setLoading(false)}};
+ useEffect(()=>{load()},[]);
+ const formatDateTime=value=>value?new Date(value).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'}):'';
+ const formatDate=value=>value?new Date(value).toLocaleDateString('en-IN',{timeZone:'Asia/Kolkata'}):'';
+ const headers=['Trip ID / Date Time','Plant Name','Bill to Party','Ship to Party','City','DO Number','DO Date Time','Vehicle Number','Driver Name','Driver Mobile','Invoice No','CN No','CN Date','Ewaybill No','Qty-CV','Weight MT','Assign Odometer KM','Trip End Odometer','Distance','Load Complete Date Time','Out Date Time','Customer Report Date Time','Delivered Date Time','Return Plant Name','Return Plant Date Time','POD Time','TAT Time','Trip Time','Actual Delivered Qty','Return Qty','Quantity Difference'];
+ const tableRows=rows.map(row=>[
+  `${row.tripId||'-'}${row.tripDateTime?` / ${formatDateTime(row.tripDateTime)}`:''}`,row.plantName||'-',row.billToParty||'-',row.shipToParty||'-',row.city||'-',row.doNumber||'-',row.doDateTime?row.doDateTime.split(', ').map(formatDateTime).join(', '):'-',row.vehicleNumber||'-',row.driverName||'-',row.driverMobile||'-',row.invoiceNo||'-',row.cnNo||'-',formatDate(row.cnDate)||'-',row.ewaybillNo||'-',row.qtyCv||'-',row.weightMt||'-',row.assignOdometer||'-',row.tripEndOdometer||'-',row.distance===''?'':`${row.distance} KM`,formatDateTime(row.loadCompleteDateTime)||'-',formatDateTime(row.outDateTime)||'-',formatDateTime(row.customerReportDateTime)||'-',formatDateTime(row.deliveredDateTime)||'-',row.returnPlantName||'-',formatDateTime(row.returnPlantDateTime)||'-',formatDateTime(row.podTime)||'-',row.tatTime||'-',row.tripTime||'-',row.actualDeliveredQty||'-',row.returnQty||'-',row.quantityDifference===''?'':row.quantityDifference
+ ]);
+ const pageCount=Math.max(1,Math.ceil(tableRows.length/pageSize));const shown=tableRows.slice((page-1)*pageSize,page*pageSize);
+ return <>
+  <div className="tabs"><AnimatedButton variant="ghost" onClick={()=>window.location.assign('/reports/live-history')}>Live History</AnimatedButton><AnimatedButton variant="blue">Trip Report</AnimatedButton></div>
+  <div className="page-head document-page-head"><div><p className="eyebrow">Report</p><h1>Trip Report</h1></div></div>
+  <form className="trip-report-filters" onSubmit={load}>
+   <label>From Date<input type="date" value={from} max={to||today} onChange={e=>setFrom(e.target.value)} required/></label>
+   <label>To Date<input type="date" value={to} min={from} max={today} onChange={e=>setTo(e.target.value)} required/></label>
+   <MultiSelectDropdown label="Vehicle Number" items={vehicles} selected={selectedVehicles} setSelected={setSelectedVehicles} open={openDropdown==='vehicles'} setOpen={open=>setOpenDropdown(open?'vehicles':null)} resetKey={resetKey}/>
+   <MultiSelectDropdown label="Ship to Party" items={parties} selected={selectedParties} setSelected={setSelectedParties} open={openDropdown==='parties'} setOpen={open=>setOpenDropdown(open?'parties':null)} resetKey={resetKey}/>
+   <label>Search<input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Trip ID, vehicle, customer..."/></label>
+   <div className="trip-filter-actions"><AnimatedButton variant="blue" type="submit" loading={loading}>Search</AnimatedButton><AnimatedButton variant="ghost" type="button" onClick={()=>{setFrom(today);setTo(today);setSelectedVehicles([]);setSelectedParties([]);setSearch('');setOpenDropdown(null);setResetKey(key=>key+1);}}>Reset</AnimatedButton></div>
+  </form>
+  {loading&&!loaded?<Skeleton/>:<><div className="fleet-table-wrap">{<table><thead><tr>{headers.map(header=><th key={header}>{header}</th>)}</tr></thead><tbody>{shown.map((row,index)=><tr key={index}>{row.map((cell,column)=><td key={column}>{cell}</td>)}</tr>)}</tbody></table>}{!shown.length&&<div className="fleet-empty">No trip records match the selected filters.</div>}</div><div className="trip-report-pagination"><label>Rows per page<select value={pageSize} onChange={e=>{setPageSize(Number(e.target.value));setPage(1)}}><option>25</option><option>50</option><option>100</option></select></label><span>Page {page} of {pageCount}</span><AnimatedButton variant="ghost" disabled={page<=1} onClick={()=>setPage(p=>p-1)}>Previous</AnimatedButton><AnimatedButton variant="ghost" disabled={page>=pageCount} onClick={()=>setPage(p=>p+1)}>Next</AnimatedButton></div></>}
+ </>
+}
+
 function LiveHistory(){
+ const {user}=useAuth();
  const todayParts=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date());
  const todayValues=Object.fromEntries(todayParts.filter(part=>part.type!=='literal').map(part=>[part.type,part.value]));
  const today=`${todayValues.year}-${todayValues.month}-${todayValues.day}`;
@@ -1287,7 +1423,7 @@ function LiveHistory(){
   ]),`Live_History_${from}_to_${to}.xls`,'Live History');
  };
  return <>
-  <div className="tabs"><AnimatedButton variant="blue">Live History</AnimatedButton></div>
+  <div className="tabs"><AnimatedButton variant="blue">Live History</AnimatedButton>{canTabView(user,'report','Trip Report')&&<AnimatedButton variant="ghost" onClick={()=>window.location.assign('/reports/trip-report')}>Trip Report</AnimatedButton>}</div>
   <div className="page-head document-page-head"><div><p className="eyebrow">Report</p><h1>Live History</h1></div><AnimatedButton variant="ghost" onClick={download} aria-label="Download Excel" disabled={!rows.length}><Download/> Download</AnimatedButton></div>
   <form className="history-filters" onSubmit={load}>
    <label>From Date<input type="date" value={from} max={to||today} onChange={event=>setFrom(event.target.value)} required/></label>
@@ -1940,13 +2076,21 @@ function UsersPage(){
     permissions[key]={view:key==='dashboard'||level==='view'||level==='edit',edit:level==='edit'};
    }else if(saved&&typeof saved==='object'){
     const editAccess=saved.edit===true;
-    permissions[key]={view:key==='dashboard'||saved.view===true||editAccess,edit:editAccess};
+    permissions[key]={view:key==='dashboard'||saved.view===true||editAccess,edit:editAccess,tabs:saved.tabs&&typeof saved.tabs==='object'?saved.tabs:permissions[key].tabs};
    }
   }
   permissions.dashboard.view=true;
   setEdit(u||null);
   setForm({fullName:u?.fullName||'',username:u?.username||'',password:'',notificationSettingsAccess:u?.notificationSettingsAccess===true,permissions});
   setModal(true);
+ };
+ const changeTabPermission=(key,tab,checked)=>{
+  setForm(current=>{
+   const tabs=current.permissions[key]?.tabs||Object.fromEntries(PAGE_TABS[key].map(name=>[name,{view:false,edit:false}]));
+    const nextTabs={...tabs,[tab]:{view:checked,edit:checked}};
+   const selected=Object.values(nextTabs).some(access=>access.view||access.edit);
+   return {...current,permissions:{...current.permissions,[key]:{view:selected,edit:selected,tabs:nextTabs}}};
+  });
  };
  const changePermission=(key,capability,checked)=>{
   if(key==='dashboard'&&capability==='view')return;
@@ -1963,6 +2107,11 @@ function UsersPage(){
   ...current,
   permissions:Object.fromEntries(PERMISSION_PAGES.map(({key})=>{
    const access=current.permissions[key];
+    if(PAGE_TABS[key]){
+     const full={view:true,edit:true};
+     const tabs=Object.fromEntries(PAGE_TABS[key].map(tab=>[tab,full]));
+     return [key,{view:true,edit:true,tabs}];
+    }
    if(capability==='edit')return [key,{view:true,edit:true}];
    return [key,{view:true,edit:access.edit}];
   }))
@@ -2036,16 +2185,26 @@ function UsersPage(){
      const disabled=saving||permissionsReadOnly;
      return <fieldset className="permission-card" key={key}>
       <legend>{label}</legend>
-      <div className="permission-options">
-       <label className="permission-check">
-        <input type="checkbox" checked={lockedDashboardView||access.view} disabled={disabled||lockedDashboardView} onChange={event=>changePermission(key,'view',event.target.checked)}/>
-        <span className="permission-checkmark" aria-hidden="true">✓</span><span>View</span>
-       </label>
-       <label className="permission-check">
-        <input type="checkbox" checked={access.edit} disabled={disabled} onChange={event=>changePermission(key,'edit',event.target.checked)}/>
-        <span className="permission-checkmark" aria-hidden="true">✓</span><span>Edit</span>
-       </label>
-      </div>
+       {PAGE_TABS[key] ? (
+        <div className="permission-options main-tab-options">{PAGE_TABS[key].map(tab=>{
+        const tabAccess=access.tabs?.[tab]||{view:false,edit:false};
+        return <label className="permission-check" key={tab}>
+         <input type="checkbox" checked={tabAccess.view===true||tabAccess.edit===true} disabled={disabled} onChange={e=>changeTabPermission(key,tab,e.target.checked)}/>
+         <span className="permission-checkmark" aria-hidden="true">✓</span><span>{tab}</span>
+        </label>
+        })}</div>
+       ) : (
+        <div className="permission-options">
+         <label className="permission-check">
+          <input type="checkbox" checked={lockedDashboardView||access.view} disabled={disabled||lockedDashboardView} onChange={event=>changePermission(key,'view',event.target.checked)}/>
+          <span className="permission-checkmark" aria-hidden="true">✓</span><span>View</span>
+         </label>
+         <label className="permission-check">
+          <input type="checkbox" checked={access.edit} disabled={disabled} onChange={event=>changePermission(key,'edit',event.target.checked)}/>
+          <span className="permission-checkmark" aria-hidden="true">✓</span><span>Edit</span>
+         </label>
+        </div>
+       )}
       {lockedDashboardView&&<small className="default-permission">Default access</small>}
       {key==='sikkaAi'&&<small className="readonly-permission">Sikka AI remains read-only.</small>}
      </fieldset>
@@ -2384,6 +2543,15 @@ function ChatMessage({message,onAskAgain,onLoadMoreHistory,loadingMoreHistory=fa
    {answer.type==='vehicleList'&&rows.length>0&&<div className="chat-answer-table chat-history-results">
     {rows.map((row,index)=><div className="chat-history-result" key={`${row.vehicleNumber}-${index}`}><strong>{labels.vehicle}: {row.vehicleNumber}</strong><span>{labels.location}: <LocationText location={row.location} current={row.addressIsCurrent} lat={row.lat} lng={row.lng} map={row.map}/></span><span>{labels.coordinates}: {row.lat??'N/A'}, {row.lng??'N/A'}</span><span>{labels.provider}: {row.provider} · {labels.gpsTime}: {formatChatDate(row.gpsTime)} · {labels.lastUpdate}: {formatChatDate(row.lastUpdate)}</span><span>{labels.status}: {row.status}</span></div>)}
    </div>}
+    {answer.type==='projectRecords'&&rows.length>0&&<div className="chat-answer-card">
+     <b>{answer.source||chatText(language,'Records','रिकॉर्ड')} · {answer.total||rows.length}</b>
+     <div className="chat-answer-table">{rows.map((row,index)=>{
+      const entries=Object.entries(row).filter(([,value])=>value!==''&&value!==null&&value!==undefined).slice(0,12);
+      return <div className="chat-answer-row" key={`project-record-${index}`}>
+       {entries.map(([key,value])=><span key={key}><strong>{key.replace(/([A-Z])/g,' $1').replace(/^./,char=>char.toUpperCase())}:</strong> {value instanceof Date?formatChatDate(value):typeof value==='object'?JSON.stringify(value):String(value)}</span>)}
+      </div>;
+     })}</div>
+    </div>}
    {answer.type==='outside'&&<div className="chat-answer-card"><b>{labels.outside} · {answer.count||0}</b>{answer.vehicles?.length>0&&<span>{answer.vehicles.join(', ')}</span>}</div>}
    {answer.type==='outsideHistory'&&rows.length>0&&<div className="chat-answer-table chat-history-results">
     {rows.map((row,index)=><div className="chat-history-result" key={`${row.vehicleNumber}-${index}`}><strong>{row.vehicleNumber} · {row.plantName}</strong><span>{formatChatDate(row.exitTime)}</span></div>)}

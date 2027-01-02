@@ -541,7 +541,7 @@ export function VehicleDocTab({selectedVehicle,user,Modal,AnimatedButton,Table,s
   const emptyUpdate=()=>({certificateType:'registration',number:'',receiptNumber:'',validFrom:'',validTo:'',chassisNumber:'',engineNumber:'',fuelType:'',unladenWeightKgs:'',ladenGvWeightKgs:'',file:null});
   const [form,setForm]=useState(empty());
   const [update,setUpdate]=useState(emptyUpdate);
-  const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.edit===true);
+  const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.tabs?.['Vehicle Doc']?.edit===true);
   const isAdmin=Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
   const load=async()=>{const result=await loadRegistryItems('/document-registry/vehicle-documents','vehicle documents');if(result)setItems(result)};
   const reportFormError=(setError,setFieldError,formRef,message,field)=>{
@@ -1163,7 +1163,7 @@ export function DriverRegisterTab({user,Modal,AnimatedButton,Table}) {
   const [historyVersionTarget,setHistoryVersionTarget]=useState(null);const [historyDeleteText,setHistoryDeleteText]=useState('');
   const empty={fullName:'',dob:'',drivingLicenceNumber:'',transportValidFrom:'',transportValidTo:'',nonTransportValidFrom:'',nonTransportValidTo:'',licensingAuthority:'',licenceType:'Transport',file:null};
   const [form,setForm]=useState(empty);const [update,setUpdate]=useState(empty);
-  const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.edit===true);
+  const canManage=Boolean(user?.isAdmin||user?.permissions?.vehicleRegistry?.tabs?.['Driver Registry']?.edit===true);
   const isAdmin=Boolean(user?.isAdmin||String(user?.role||'').toLowerCase()==='admin');
   const load=async()=>{const result=await loadRegistryItems('/document-registry/drivers','drivers');if(result)setItems(result)};
   useEffect(()=>{
